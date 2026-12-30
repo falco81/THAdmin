@@ -13,7 +13,7 @@ Object.assign(TEXT, {
   seat_on: ['player', 'hráč'], seat_bot: ['bot', 'bot'], seat_standin: ['bot for the player', 'bot za hráče'], seat_left: ['free', 'volné'], bot_add: ['Add a bot', 'Přidat bota'], bot_remove: ['Remove the bot', 'Odebrat bota'], bot_level: ['How good it plays', 'Jak dobře hraje'], bot_easy: ['Easy', 'Lehký'], bot_normal: ['Normal', 'Normální'], bot_hard: ['Hard', 'Těžký'], bot_added: ['The bot is coming', 'Bot přichází'],
   speed: ['Speed', 'Rychlost'], sp_Slowest: ['Slowest', 'Nejpomalejší'], sp_Slower: ['Slower', 'Pomalejší'], sp_Normal: ['Normal', 'Normální'], 'sp_Max speed': ['Fast', 'Rychlá'], 'sp_And then some more': ['Fastest', 'Nejrychlejší'],
   skip_wait: ['Do not wait for windows', 'Nečekat na okna'], skip_wait_help: ['The game stands until every player has closed the briefing or the annual report.', 'Hra stojí, dokud všichni hráči nezavřou úvodní zprávu nebo výroční přehled.'], skip_done: ['The game goes on', 'Hra pokračuje'],
-  reputation: ['Reputation', 'Pověst'], cured: ['Cured', 'Vyléčeno'], deaths: ['Deaths', 'Úmrtí'], patients: ['Patients', 'Pacienti'], staff: ['Staff', 'Personál'], rooms: ['Rooms', 'Pokoje'], machines: ['Machines', 'Přístroje'], plots: ['Land', 'Pozemky'], diseases: ['Diseases', 'Nemoci'], wages: ['Wages a month', 'Mzdy za měsíc'], played_by: ['Played by', 'Hraje'], hospital_name: ['Name of the hospital', 'Název nemocnice'], heating: ['Heating (0 to 1)', 'Topení (0 až 1)'], hospital_opened: ['Open for patients', 'Otevřeno pacientům'], no_epidemics: ['No epidemics', 'Bez epidemií'], hospital_changed: ['The hospital was changed for all players', 'Nemocnice se změnila všem hráčům'],
+  reputation: ['Reputation', 'Pověst'], cured: ['Cured', 'Vyléčeno'], deaths: ['Deaths', 'Úmrtí'], patients: ['Patients', 'Pacienti'], staff: ['Staff', 'Personál'], rooms: ['Rooms', 'Pokoje'], machines: ['Machines', 'Přístroje'], plots: ['Land', 'Pozemky'], diseases: ['Diseases', 'Nemoci'], wages: ['Wages a month', 'Mzdy za měsíc'], played_by: ['Played by', 'Hraje'], hospital_name: ['Name of the hospital', 'Název nemocnice'], heating: ['Heating', 'Topení'], hospital_opened: ['Open for patients', 'Otevřeno pacientům'], no_epidemics: ['No epidemics', 'Bez epidemií'], hospital_changed: ['The hospital was changed for all players', 'Nemocnice se změnila všem hráčům'],
   Doctor: ['Doctor', 'Lékař'], Nurse: ['Nurse', 'Sestra'], Handyman: ['Handyman', 'Údržbář'], Receptionist: ['Receptionist', 'Recepční'], doctors: ['Doctors', 'Lékaři'], nurses: ['Nurses', 'Sestry'], handymen: ['Handymen', 'Údržbáři'], receptionists: ['Receptionists', 'Recepční'],
   skill: ['Skill', 'Dovednost'], fatigue: ['Tiredness', 'Únava'], happiness: ['Happiness', 'Spokojenost'], wage: ['Wage', 'Mzda'], where: ['Where', 'Kde'], corridor: ['corridor', 'chodba'], surgeon: ['Surgeon', 'Chirurg'], psychiatrist: ['Psychiatrist', 'Psychiatr'], researcher: ['Researcher', 'Výzkumník'], abilities: ['Abilities', 'Schopnosti'],
   staff_edit: ['Edit', 'Upravit'], staff_rest: ['Rested and happy', 'Odpočinutý a spokojený'], staff_fire: ['Dismiss', 'Propustit'], staff_fire_ask: ['Dismiss {0}?', 'Propustit: {0}?'], staff_hire: ['Hire', 'Najmout'], staff_hire_here: ['Hire somebody here', 'Najmout sem někoho'],
@@ -46,6 +46,19 @@ async function edit(what, args, done) {
 }
 const numberField = (name, label, value, min, max, step = 1) => h('label', {class: 'field'}, t(label), h('input', {name, type: 'number', value: String(value), min: String(min), max: String(max), step: String(step), required: true}));
 const pickField = (name, label, items, value) => h('label', {class: 'field'}, t(label), h('select', {name}, items.map(([v, l]) => h('option', {value: String(v), selected: String(v) === String(value)}, l))));
+const checkField = (name, label, on) => h('label', {class: 'row nowrap'}, h('input', {type: 'checkbox', name, checked: !!on}), t(label));
+const shownPercent = (v) => Math.round(v * 10000) / 100;
+const percentField = (name, label, value, min = 0, max = 100, step = 'any') => h('label', {class: 'field'}, t(label) + ' (%)', h('input', {name, type: 'number', value: String(shownPercent(value)), min: String(min), max: String(max), step: String(step), required: true}));
+const hospitalField = (id, everybody) => pickField('hospital', 'company', [...(everybody ? [[0, t('all_hospitals')]] : []), ...S.companies.map((c) => [c.id, c.name])], id || 0);
+/** What a form says otherwise than before: texts, numbers, percents (kept as 0 to 1) and switches. */
+function changed(r, old, {text = [], number = [], percent = [], check = []}) {
+  const out = {};
+  for (const k of text) if (r[k].trim() !== old[k]) out[k] = r[k].trim();
+  for (const k of number) if (+r[k] !== old[k]) out[k] = +r[k];
+  for (const k of percent) if (+r[k] !== shownPercent(old[k])) out[k] = +r[k] / 100;
+  for (const k of check) if (!!r[k] !== !!old[k]) out[k] = !!r[k];
+  return out;
+}
 const asPercent = (v) => Math.round(v * 100) + ' %';
 let catalogue = null;
 async function gameCatalogue() { if (!catalogue) catalogue = await ask1('catalogue'); return catalogue; }
@@ -81,17 +94,29 @@ PAGES.rooms_page = () => [header(t('rooms_page'), button(t('room_new'), act(newR
         : h('ul', {class: 'rows'}, r.clients.map((c) => h('li', {}, h('div', {class: 'who'}, h('b', {}, c.name), h('span', {class: 'soft'}, t(c.bot ? 'seat_bot' : 'seat_on')))))))))))];
 
 /* ---- cheats ---- */
-const CHEATS = [['money', 'all_research', 'max_reputation', 'reset_death_count'], ['repair_all_machines', 'toggle_invulnerable_machines', 'increase_prices', 'decrease_prices'], ['create_patient', 'emergency', 'vip'], ['epidemic', 'toggle_epidemic', 'show_infected', 'earthquake', 'toggle_earthquake'], ['end_month', 'end_year', 'win_level', 'lose_level']];
-const HARD_CHEATS = ['epidemic', 'earthquake', 'end_year', 'win_level', 'lose_level'];
+/** Disasters: the ones which can be chosen in detail, each asks first. */
+async function sendEmergency(c) {
+  const all = (await gameCatalogue()).diseases, r = await ask({title: t('ch_emergency'), help: t('em_help'), ok: t('ch_emergency'), bad: true, fields: [pickField('disease', 'disease', [['', t('any_disease')], ...all.map((d) => [d.id, d.name])]), numberField('count', 'spawn_count', 5, 1, 30), percentField('percentage', 'em_percentage', 0.75, 1), numberField('bonus', 'em_bonus', 1000, 0, 1e6)]});
+  if (r) await edit('emergency', {hospital: c.id, disease: r.disease, count: +r.count, percentage: r.percentage / 100, bonus: +r.bonus}, 'cheat_done');
+}
+async function trouble(c, kind) {
+  if (kind.endsWith('_end')) { await edit('trouble', {hospital: c.id, kind}, 'cheat_done'); return; }
+  const r = await ask({title: t('cheat_ask', t('tr_' + kind)), help: t('tr_' + kind + '_help'), ok: t('tr_' + kind), bad: true, fields: [hospitalField(c.id, true), pickField('level', 'tr_level', [1, 2, 3].map((n) => [n, t('tr_level_' + n)]), 1)]});
+  if (r) await edit('trouble', {hospital: +r.hospital, kind, level: +r.level}, 'cheat_done');
+}
+const TROUBLES = ['rats', 'epidemic', 'epidemic_end', 'smear', 'smear_end'];
+const CHEATS = [['money', 'all_research', 'max_reputation', 'reset_death_count'], ['repair_all_machines', 'toggle_invulnerable_machines', 'increase_prices', 'decrease_prices'], ['create_patient', 'vip', 'show_infected', 'toggle_epidemic'], ['end_month', 'end_year', 'win_level', 'lose_level']];
+const HARD_CHEATS = ['end_year', 'win_level', 'lose_level'];
 async function cheat(c, name) {
   if (HARD_CHEATS.includes(name) && !await ask({title: t('cheat_ask', t('ch_' + name)), help: t('cheats_help'), ok: t('ch_' + name), bad: true})) return;
   await edit('cheat', {hospital: c.id, name}, 'cheat_done');
 }
 const cheatBox = (c) => h('section', {class: 'sheet'}, h('div', {class: 'title'}, h('h2', {class: 'grow'}, t('cheats'))), h('div', {class: 'pad stack'}, h('p', {class: 'soft hint'}, t('cheats_help')), CHEATS.map((g) => h('div', {class: 'row'}, g.map((n) => button(t('ch_' + n), act(() => cheat(c, n)), 'small' + (HARD_CHEATS.includes(n) ? ' bad' : ''), {'data-focus': 'ch' + n, disabled: !S.game.script})))),
-  h('div', {class: 'row'}, button(t('spawn'), act(() => sendPatients(c)), 'small', {disabled: !S.game.script}), button(t('litter'), act(() => edit('litter', {hospital: c.id}, 'cheat_done')), 'small', {disabled: !S.game.script}), button(t('fax'), act(() => sendFax(c.id)), 'small', {disabled: !S.game.script}))));
+  h('div', {class: 'row'}, button(t('spawn'), act(() => sendPatients(c)), 'small', {disabled: !S.game.script}), button(t('litter'), act(() => edit('litter', {hospital: c.id}, 'cheat_done')), 'small', {disabled: !S.game.script}), button(t('tidy_up'), act(() => edit('litter', {hospital: c.id, all: true}, 'cheat_done')), 'small', {disabled: !S.game.script}), button(t('fax'), act(() => sendFax(c.id)), 'small', {disabled: !S.game.script})),
+  h('div', {class: 'sub'}, t('troubles')), h('div', {class: 'row'}, button(t('ch_emergency') + '…', act(() => sendEmergency(c)), 'small bad', {disabled: !S.game.script}), TROUBLES.map((k) => button(t('tr_' + k) + (k.endsWith('_end') ? '' : '…'), act(() => trouble(c, k)), 'small' + (k.endsWith('_end') ? '' : ' bad'), {'data-focus': 'tr' + k, disabled: !S.game.script})))));
 async function sendPatients(c) {
-  const all = (await gameCatalogue()).diseases, r = await ask({title: t('spawn'), ok: t('spawn'), fields: [numberField('count', 'spawn_count', 5, 1, 50), pickField('disease', 'disease', [['', t('any_disease')], ...all.map((d) => [d.id, d.name])])]});
-  if (r) await edit('spawn', {hospital: c.id, count: +r.count, disease: r.disease}, 'cheat_done');
+  const all = (await gameCatalogue()).diseases, r = await ask({title: t('spawn'), ok: t('spawn'), fields: [hospitalField(c.id, true), numberField('count', 'spawn_count', 5, 1, 50), pickField('disease', 'disease', [['', t('any_disease')], ...all.map((d) => [d.id, d.name])])]});
+  if (r) await edit('spawn', {hospital: +r.hospital, count: +r.count, disease: r.disease}, 'cheat_done');
 }
 async function sendFax(id) {
   const r = await ask({title: t('fax'), ok: t('send'), fields: [pickField('hospital', 'company', [[0, t('all_hospitals')], ...S.companies.map((c) => [c.id, c.name])], id || 0), h('label', {class: 'field'}, t('fax_text'), h('textarea', {name: 'text', rows: '6', maxlength: '600', required: true}))]});

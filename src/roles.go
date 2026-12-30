@@ -22,7 +22,8 @@ import (
 //	moderator  commands in the chat, no rules
 //	trusted    the rules about players and the chat do not apply
 //
-// Administrators add roles of their own. Every role may have powers in the game, see powers.go.
+// Administrators add roles of their own. Every role may have powers in the game, see powers.go, and may take
+// over the rights of another role.
 const (
 	roleAdmin     = "admin"
 	roleModerator = "moderator"
@@ -42,6 +43,51 @@ type roleDef struct {
 	Free     bool     `json:"free"`     // the rules for players and the chat do not apply
 	Commands bool     `json:"commands"` // !kick and others in the chat
 	Powers   []string `json:"powers"`
+	Parent   string   `json:"parent"` // the role whose rights this one has as well
+	Deny     []string `json:"deny"`   // rights and powers of the parent which this one does not have
+	Has      []string `json:"has"`    // rights and powers together, for the interface
+}
+
+// own lists the rights and powers that a role gives on its own.
+func (d *roleDef) own() []string {
+	out := []string{}
+	if d.Free {
+		out = append(out, "free")
+	}
+	if d.Commands {
+		out = append(out, "commands")
+	}
+	return append(out, d.Powers...)
+}
+
+// tidyRights puts rights and powers in their order and leaves out what is neither.
+func tidyRights(list []string) []string {
+	return slices.DeleteFunc(append([]string{"free", "commands"}, powerNames...), func(p string) bool { return !slices.Contains(list, p) })
+}
+
+// rightsOf adds up what a role gives and what it takes over.
+func rightsOf(defs map[string]*roleDef, id string, seen ...string) []string {
+	d := defs[id]
+	if d == nil || slices.Contains(seen, id) {
+		return []string{}
+	}
+	list := slices.DeleteFunc(rightsOf(defs, d.Parent, append(seen, id)...), func(p string) bool { return slices.Contains(d.Deny, p) })
+	return tidyRights(append(list, d.own()...))
+}
+
+// inherits tells whether a role takes over the rights of another one, also by way of others.
+func inherits(defs map[string]*roleDef, id, from string) bool {
+	for range len(defs) + 1 {
+		if id == from {
+			return true
+		}
+		if d := defs[id]; d == nil || d.Parent == "" {
+			return false
+		} else {
+			id = d.Parent
+		}
+	}
+	return true
 }
 
 type roles struct {
@@ -63,6 +109,12 @@ func (r *roles) use(all []*roleDef) {
 	r.defs, r.list = map[string]*roleDef{}, nil
 	for _, d := range all {
 		r.defs[d.ID], r.list = d, append(r.list, d.ID)
+	}
+	for _, d := range all {
+		if d.Deny == nil {
+			d.Deny = []string{}
+		}
+		d.Has = rightsOf(r.defs, d.ID)
 	}
 }
 
@@ -100,9 +152,9 @@ func (s *server) loadRoleDefs() error {
 		if d == nil || d.ID == "" {
 			continue
 		}
-		d.Powers = tidyPowers(d.Powers)
+		d.Powers, d.Deny = tidyPowers(d.Powers), tidyRights(d.Deny)
 		if i := slices.IndexFunc(all, func(x *roleDef) bool { return x.ID == d.ID }); i >= 0 {
-			all[i].Powers = d.Powers
+			all[i].Powers, all[i].Parent, all[i].Deny = d.Powers, d.Parent, d.Deny
 		} else {
 			all = append(all, d)
 		}
@@ -114,12 +166,12 @@ func (s *server) loadRoleDefs() error {
 // free tells whether the rules for players leave somebody alone.
 func (s *server) free(key string) bool {
 	d := s.roles.get(s.roleOf(key))
-	return d != nil && d.Free
+	return d != nil && slices.Contains(d.Has, "free")
 }
 
 func (s *server) mayCommand(key string) bool {
 	d := s.roles.get(s.roleOf(key))
-	return d != nil && d.Commands
+	return d != nil && slices.Contains(d.Has, "commands")
 }
 
 // postRoleDef creates, changes or deletes a role.
@@ -140,6 +192,23 @@ func (s *server) postRoleDef(w http.ResponseWriter, r *http.Request, a *Admin) {
 		fail(w, http.StatusBadRequest, "bad_request")
 		return
 	}
+	if in.Action == "save" {
+		defs := map[string]*roleDef{}
+		for _, d := range all {
+			defs[d.ID] = d
+		}
+		if in.Parent != "" && defs[in.Parent] == nil {
+			fail(w, http.StatusBadRequest, "bad_request")
+			return
+		}
+		if in.Parent != "" && in.ID != "" && inherits(defs, in.Parent, in.ID) {
+			fail(w, http.StatusConflict, "role_circle")
+			return
+		}
+		if in.Deny = tidyRights(in.Deny); in.Parent == "" {
+			in.Deny = []string{}
+		}
+	}
 	said := in.ID
 	if in.Action == "delete" {
 		said = all[at].Name
@@ -147,9 +216,16 @@ func (s *server) postRoleDef(w http.ResponseWriter, r *http.Request, a *Admin) {
 			oops(w, err)
 			return
 		}
+		// Roles which took over its rights keep what they have.
+		for _, d := range all {
+			if d.Parent == in.ID {
+				d.Free, d.Commands, d.Powers = slices.Contains(d.Has, "free"), slices.Contains(d.Has, "commands"), tidyPowers(d.Has)
+				d.Parent, d.Deny = "", []string{}
+			}
+		}
 		all = slices.Delete(all, at, at+1)
 	} else if d := in.roleDef; standard {
-		all[at].Powers = tidyPowers(d.Powers)
+		all[at].Powers, all[at].Parent, all[at].Deny = tidyPowers(d.Powers), d.Parent, d.Deny
 	} else {
 		d.Name, d.About, d.Powers = cleanText(d.Name), cleanText(d.About), tidyPowers(d.Powers)
 		if n := utf8.RuneCountInString(d.Name); n < 1 || n > 30 || utf8.RuneCountInString(d.About) > 200 {
@@ -304,7 +380,7 @@ func (s *server) postRole(w http.ResponseWriter, r *http.Request, a *Admin) {
 		if said == "" {
 			said = "Your role on this server is now: " + d.Name + "."
 		}
-		if d.Commands {
+		if slices.Contains(d.Has, "commands") {
 			said += " Write !help to the server."
 		}
 		s.game.tell(c.ID, said)

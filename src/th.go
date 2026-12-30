@@ -109,11 +109,6 @@ func gameService(ctx context.Context, c *Config, action string) error {
 	return nil
 }
 
-// powers of players need changes of the game that all players would have to have.
-var powerNames = []string{}
-
-func tidyPowers([]string) []string                { return []string{} }
-func (s *server) powersOf(string) []string        { return []string{} }
 func (*Config) gameSecret(string) (string, error) { return "", nil }
 
 func (i *saveInfo) about(path string) {
@@ -228,7 +223,7 @@ func (s *server) postRoom(w http.ResponseWriter, r *http.Request, a *Admin) {
 	reply(w, map[string]bool{"ok": true})
 }
 
-var questions = []string{"summary", "staff", "patients", "rooms", "machines", "plots", "diseases", "catalogue", "map", "tile"}
+var questions = []string{"summary", "staff", "patients", "rooms", "machines", "plots", "diseases", "catalogue", "map", "tile", "research", "world"}
 
 func (s *server) getQuery(w http.ResponseWriter, r *http.Request, _ *Admin) {
 	q := r.URL.Query()
@@ -250,7 +245,21 @@ func (s *server) getQuery(w http.ResponseWriter, r *http.Request, _ *Admin) {
 	reply(w, out)
 }
 
-var changes = []string{"hospital", "cheat", "staff", "hire", "patient", "spawn", "machine", "plot", "object", "litter", "disease", "date", "earthquake", "message", "speed", "skip_wait"}
+var changes = []string{"hospital", "cheat", "staff", "hire", "patient", "spawn", "machine", "room", "plot", "object", "litter", "disease", "research", "emergency", "trouble",
+	"world", "goal", "date", "earthquake", "message", "speed", "skip_wait", "batch"}
+
+// inBatch tells whether everything in a list of changes may be made by the interface.
+func inBatch(args map[string]any) bool {
+	list, _ := args["list"].([]any)
+	for _, x := range list {
+		m, _ := x.(map[string]any)
+		op, _ := m["op"].(string)
+		if op == "batch" || !slices.Contains(changes, op) {
+			return false
+		}
+	}
+	return len(list) > 0 && len(list) <= 100
+}
 
 func (s *server) postEdit(w http.ResponseWriter, r *http.Request, a *Admin) {
 	var in struct {
@@ -266,6 +275,10 @@ func (s *server) postEdit(w http.ResponseWriter, r *http.Request, a *Admin) {
 	}
 	if in.Args == nil {
 		in.Args = map[string]any{}
+	}
+	if in.What == "batch" && !inBatch(in.Args) {
+		fail(w, http.StatusBadRequest, "bad_request")
+		return
 	}
 	detail, _ := json.Marshal(in.Args)
 	s.log(a, "edit_"+in.What, "%s: %s", s.game.snapshot().Game.Room, detail)

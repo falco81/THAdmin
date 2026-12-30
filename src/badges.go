@@ -3,12 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log"
 	"maps"
 	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -73,13 +73,6 @@ func (b *badges) bare(raw string) string {
 		}
 	}
 	return name
-}
-
-func taggedName(name, tag string) string {
-	if tag == "" {
-		return name
-	}
-	return tag + " " + name
 }
 
 func (s *server) loadBadges() {
@@ -154,23 +147,8 @@ func (s *server) postBadges(w http.ResponseWriter, r *http.Request, a *Admin) {
 	reply(w, map[string]bool{"ok": true})
 }
 
-const (
-	renamesAtMost = 5
-	renamesTime   = 10 * time.Minute
-)
-
-// renamed counts how often the server renamed a client. Something that never fits, like a name that
-// somebody else has, must not go on for ever.
-type renamed map[uint32][]time.Time
-
-func (r renamed) may(id uint32, now time.Time) bool {
-	r[id] = slices.DeleteFunc(r[id], func(t time.Time) bool { return now.Sub(t) > renamesTime })
-	if len(r[id]) >= renamesAtMost {
-		return false
-	}
-	r[id] = append(r[id], now)
-	return true
-}
+// renameTime is what somebody has for joining again with another name before the next warning.
+const renameTime = time.Minute
 
 // countedName is the last forbidden name of a client, so that it counts once.
 type countedName struct {
@@ -180,8 +158,10 @@ type countedName struct {
 
 // watchBadges keeps the names in the game. Players rename themselves and join again, and nobody
 // without a role may put such a tag in front of the name.
+// watchBadges gives the tags to the game server, which puts them in front of names in the chat, and watches the
+// names of players. OpenTH cannot change a name, so who uses a forbidden one is told to choose another.
 func (s *server) watchBadges(ctx context.Context) {
-	done, given, counted := renamed{}, map[uint32]string{}, map[uint32]countedName{}
+	counted, sent, loads := map[uint32]countedName{}, "", -1
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
@@ -190,51 +170,36 @@ func (s *server) watchBadges(ctx context.Context) {
 			return
 		case <-tick.C:
 		}
-		here, all := map[uint32]bool{}, s.game.snapshot().Clients
-		allowed := s.rules.keepNames(all)
-		for _, c := range all {
+		snap := s.game.snapshot()
+		if !snap.Game.Connected {
+			loads = -1
+			continue
+		}
+		here, tags := map[uint32]bool{}, map[string]string{}
+		allowed := s.rules.keepNames(snap.Clients)
+		for _, c := range snap.Clients {
 			here[c.ID] = true
 			if c.Key == "" || c.Name == "" {
-				continue // the role is not known yet
+				continue
 			}
 			s.rules.nameSeen(c, c.Name, true)
 			role := s.roleOf(c.Key)
-			if role != "" || c.Web {
+			if tag := s.badges.tag(role); tag != "" {
+				tags[strconv.FormatUint(uint64(c.ID), 10)] = tag
+			}
+			if role != "" || c.Web || !s.rules.current().on(teamNames) || allowed(c) == c.Name {
 				delete(counted, c.ID)
+			} else if x := counted[c.ID]; x.raw != c.raw || time.Since(x.at) > renameTime {
+				counted[c.ID] = countedName{c.raw, time.Now()}
+				s.rules.nameOffence(ctx, c)
 			}
-			name := allowed(c)
-			want := taggedName(name, s.badges.tag(role))
-			if want == c.raw {
-				continue
-			}
-			// A tag that the server itself gave and that has to go with the role is no offence.
-			if role == "" && !c.Web && c.raw != given[c.ID] && s.rules.current().on(teamNames) && (name != c.Name || cleanText(c.raw) != c.Name) {
-				if x := counted[c.ID]; x.raw != c.raw || time.Since(x.at) > 5*time.Second {
-					counted[c.ID] = countedName{c.raw, time.Now()}
-					if s.rules.nameOffence(ctx, c, name) {
-						continue
-					}
-				}
-			} else if !done.may(c.ID, time.Now()) {
-				continue
-			}
-			if _, err := s.game.rcon(ctx, fmt.Sprintf("client_name %d %s", c.ID, quote(want))); err != nil {
-				log.Printf("roles: %v", err)
-			} else {
-				given[c.ID] = want
+		}
+		if text, _ := json.Marshal(tags); string(text) != sent || loads != snap.Game.Loads {
+			if err := s.game.call(ctx, "tags", map[string]any{"tags": tags}, nil); err == nil || loads != snap.Game.Loads {
+				sent, loads = string(text), snap.Game.Loads // (an older server is asked once)
 			}
 		}
 		s.rules.names.tidy(here, time.Now())
-		for id := range done {
-			if !here[id] {
-				delete(done, id)
-			}
-		}
-		for id := range given {
-			if !here[id] {
-				delete(given, id)
-			}
-		}
 		for id := range counted {
 			if !here[id] {
 				delete(counted, id)

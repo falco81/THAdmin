@@ -3,9 +3,6 @@
 
 const MSG_COLOURS = {black: '#101010', gray: '#626562', silver: '#c8c8c8', red: '#fc0000', brown: '#a46040', ltbrown: '#b0b084', orange: '#fcb030', gold: '#fcc000', yellow: '#fcf880', green: '#90e05c', dkgreen: '#b4cc7c', blue: '#3890e8', ltblue: '#80c4fc', dkblue: '#8484a4', purple: '#a888e0', cream: '#d49480'};
 const MSG_FONTS = ['n', 'b', 'm', 't'];
-// Pictures of the game, they have places of their own in its font.
-const MSG_ICONS = {train: '\ue2b4', bus: '\ue2b6', lorry: '\ue2b5', plane: '\ue2b7', ship: '\ue2b8', check: '\ue2ac', cross: '\ue2ad', town: '\ue29b', city: '\ue29c'};
-const ICON_CHARS = Object.values(MSG_ICONS).join('');
 const MSG_VIAS = ['news', 'window', 'chat'], MSG_TABS = ['send', 'auto', 'templates', 'history'];
 const MAX_PIECES = 81;
 Object.assign(S, {messages: null, msgTab: 'send', msg: {via: 'news', to: 'all', text: '', template: '', align: ''}, tpl: null, sampleText: ''});
@@ -23,7 +20,7 @@ function sampleVars(more) {
   const top = [...S.companies].sort((a, b) => b.value - a.value), rank = (i) => (top[i] ? `${top[i].name} ($${top[i].value.toLocaleString('en-GB')})` : '–');
   const now = new Date(), d = /^(\d+)-(\d+)-(\d+)$/.exec(S.game.date || '1950-01-01');
   return {server: S.game.server || 'OpenTH', date: `${+d[3]} ${['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d[2] - 1]} ${+d[1]}`, year: String(+d[1]), time: `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`,
-    players: String(S.clients.filter((c) => !c.web).length), companies: String(S.companies.length), player: (S.clients.find((c) => !c.web) || {name: 'Alice'}).name, company: top[0] ? top[0].name : 'Alice Transport', previous: top[1] ? top[1].name : 'Bob Transport', town: 'Springfield', value: '1,000', first: rank(0), second: rank(1), third: rank(2), rules: (S.messages && S.messages.rulesText) || t('gr_none'), ...more};
+    players: String(S.clients.filter((c) => !c.web).length), companies: String(S.companies.length), player: (S.clients.find((c) => !c.web) || {name: 'Alice'}).name, company: top[0] ? top[0].name : 'St. Alice', previous: top[1] ? top[1].name : 'Bob Memorial', town: 'Springfield', value: '1,000', first: rank(0), second: rank(1), third: rank(2), rules: (S.messages && S.messages.rulesText) || t('gr_none'), ...more};
 }
 const pieceSpan = (p, more) => h('span', {class: `mf-${p.f || 'n'}${(p.c || 'black') === 'black' ? '' : ' lit'}`, style: {color: MSG_COLOURS[p.c || 'black']}, ...more}, p.t);
 /** A message as players see it. */
@@ -39,8 +36,8 @@ function countPieces(lines) {
   lines.forEach((l, i) => {
     let last = null, len = 0;
     for (const p of l) for (const ch of p.t) {
-      const f = p.f || 'n', c = /[ \u00a0]/.test(ch) && last && last.f === f ? last.c : p.c || 'black', icon = ICON_CHARS.includes(ch);
-      if (!last || icon || last.f !== f || last.c !== c) n++;
+      const f = p.f || 'n', c = /[ \u00a0]/.test(ch) && last && last.f === f ? last.c : p.c || 'black';
+      if (!last || last.f !== f || last.c !== c) n++;
       last = {f, c}; len++;
     }
     if (!len && i < lines.length - 1) n++;
@@ -210,7 +207,6 @@ function visualEditor(state, changed) {
     undo.disabled = !state.undo.length; redo.disabled = !state.redo.length;
   }
   const bar = h('div', {class: 'tools', role: 'toolbar', 'aria-label': t('tools')}, font, swatches,
-    h('div', {class: 'row'}, Object.entries(MSG_ICONS).map(([k, ch]) => tool(t('mi_' + k), h('span', {class: 'mf-icon'}, ch), () => { area.focus(); insert(ch); }))),
     h('div', {class: 'row'},
       tool(t('put_value_help'), t('put_value') + ' ▾', (e) => popup(e, ['text', ...S.messages.vars].map((v) => [`{${v}}  ${t('mv_' + v)}`, () => { area.focus(); insert(`{${v}}`); }]))),
       tool(t('put_picture'), t('put_picture') + ' ▾', (e) => popup(e, Object.entries(PICTURES).map(([k, [c, text]]) => [t('pic_' + k), () => insertBlock(text, c)]))),

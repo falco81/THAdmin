@@ -1,7 +1,7 @@
 'use strict';
 /* The map of the running game. The server sends only numbers (which picture is on which tile) and
  * the game's own pictures once; the browser draws everything. */
-const M = {data: null, blocks: null, scale: 0, x: 0, y: 0, goal: null, page: null, mark: null, show: {people: true, names: true, owners: true}, follow: false};
+const M = {data: null, blocks: null, scale: 0, x: 0, y: 0, goal: null, page: null, mark: null, carry: null, show: {people: true, names: true, owners: true}, follow: false};
 const TW = 32, TH = 16;
 const tilePixel = (x, y) => [(x - y) * TW, (x + y) * TH];
 const pixelTile = (px, py) => [Math.floor((px / TW + py / TH) / 2), Math.floor((py / TH - px / TW) / 2)];
@@ -29,6 +29,7 @@ async function loadBlocks() {
   }
   return list;
 }
+const directionField = (keep) => pickField('direction', 'direction', [...(keep ? [['', t('dir_same')]] : []), ...['north', 'east', 'south', 'west'].map((k) => [k, t('dir_' + k)])], keep ? '' : 'north');
 function tileItems(d) {
   const at = {x: d.x, y: d.y}, whose = companyById(d.owner), items = [d.room ? d.room.name : t('tile', d.x, d.y), [t('live_show'), () => liveShow(d.x, d.y)], [t('copy_place'), () => copyText(`${d.x} ${d.y}`)], whose ? [t('open_company', whose.name), () => pickCompany(d.owner)] : false];
   for (const o of d.items) {
@@ -36,10 +37,19 @@ function tileItems(d) {
     if (more) items.push([(o.name || o.disease || t('patients')) + '…', (ev) => popup(ev, more(o).filter((x) => !Array.isArray(x) || ![t('show_on_map'), t('live_show')].includes(x[0])))]);
     else if (!d.room) items.push([`${t('object_remove')}: ${o.name}`, () => edit('object', {field: 'remove', item: o.id}, 'cheat_done'), 'bad']);
   }
+  if (d.room) items.push([d.room.name + '…', (ev) => popup(ev, placeItems(d.room).filter((x) => !Array.isArray(x) || ![t('show_on_map'), t('live_show')].includes(x[0])))]);
+  for (const o of d.items.filter((x) => x.type === 'object' && !d.room)) items.push([`${t('object_move')}: ${o.name}`, () => { M.carry = {what: 'object', id: o.id, name: o.name}; toast(t('carry_help', o.name)); }]);
   items.push(null);
+  if (M.carry) items.push([t('carry_put', M.carry.name), async () => {
+    const {what, id, name} = M.carry;
+    let direction;
+    if (what === 'object') { const r = await ask({title: t('carry_put', name), ok: t('object_move'), fields: directionField(true)}); if (!r) return; direction = r.direction || undefined; }
+    await (what === 'object' ? edit('object', {field: 'move', item: id, direction, ...at}, 'cheat_done') : edit('staff', {item: id, field: 'move', value: at}, 'cheat_done'));
+    M.carry = null;
+  }], [t('carry_drop'), () => { M.carry = null; }], null);
   if (whose && d.inside && d.passable) items.push([t('staff_hire_here'), () => hire(at, d.owner)], d.room ? false : [t('put_object'), async () => {
     const list = (await gameCatalogue()).objects.filter((o) => ['bench', 'plant', 'radiator', 'extinguisher', 'drinks_machine', 'bin', 'reception_desk'].includes(o.id));
-    const r = await ask({title: t('put_object'), ok: t('put_object'), fields: pickField('kind', 'object', list.map((o) => [o.id, o.name]))}); if (r) await edit('object', {hospital: d.owner, kind: r.kind, ...at}, 'cheat_done');
+    const r = await ask({title: t('put_object'), ok: t('put_object'), fields: [pickField('kind', 'object', list.map((o) => [o.id, o.name])), directionField()]}); if (r) await edit('object', {hospital: d.owner, kind: r.kind, direction: r.direction, ...at}, 'cheat_done');
   }]);
   if (d.plot) items.push([`${t('plot_n', d.plot)}: ${t('plot_give')}`, () => plotOwner({id: d.plot, owner: d.owner})]);
   return items;

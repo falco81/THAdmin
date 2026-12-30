@@ -25,21 +25,23 @@ function pickCompany(id) {
 }
 
 /* ---- operations ---- */
+const HOSPITAL_NUMBERS = {balance: ['money', -1e9, 1e9], loan: ['loan', 0, 1e8], value: ['value', 0, 1e9], reputation: ['reputation', 0, 1000], cured: ['cured', 0, 1e6], not_cured: ['not_cured', 0, 1e6], deaths: ['deaths', 0, 1e6], visitors: ['visitors', 0, 1e7], explosions: ['explosions', 0, 1e6]};
+const HOSPITAL_SWITCHES = ['opened', 'boiler', 'epidemics_disabled', 'invulnerable_machines', 'no_rest', 'queuejump'];
+const POLICY_NUMBERS = {send_home: [0, 100], guess_cure: [0, 100], stop_procedure: [100, 200], goto_staffroom: [0, 100]};
+/** Everything about a hospital in one form. Only what was changed is sent, in one stop of the game. */
 async function editCompany(c) {
   if (!needEditing()) return;
   const d = (await ask1('summary')).hospitals.find((x) => x.id === c.id);
   if (!d) throw new ApiError(t('e_th_no_answer'));
-  const r = await ask({title: t('edit_company', c.name), ok: t('save'), wide: true, fields: h('div', {class: 'form2'},
-    h('label', {class: 'field'}, t('hospital_name'), h('input', {name: 'name', value: d.name, maxlength: '60', required: true})), numberField('reputation', 'reputation', d.reputation, 0, 1000),
-    numberField('balance', 'money', d.balance, -1e9, 1e9), numberField('loan', 'loan', d.loan, 0, 1e8), numberField('value', 'value', d.value, 0, 1e9),
-    numberField('cured', 'cured', d.cured, 0, 1e6), numberField('deaths', 'deaths', d.deaths, 0, 1e6), numberField('heating', 'heating', d.heating, 0, 1, 'any'),
-    h('label', {class: 'row'}, h('input', {type: 'checkbox', name: 'opened', checked: d.opened}), t('hospital_opened')), h('label', {class: 'row'}, h('input', {type: 'checkbox', name: 'epidemics_disabled', checked: d.epidemics_disabled}), t('no_epidemics')))});
+  const p = d.policies, box = (title, ...kids) => h('div', {}, h('h3', {}, t(title)), ...kids);
+  const r = await ask({title: t('edit_company', c.name), ok: t('save'), wide: true, check: (x) => (+x.send_home > +x.guess_cure ? t('policy_order') : ''), fields: h('div', {class: 'stack'},
+    box('ed_figures', h('div', {class: 'form2'}, h('label', {class: 'field'}, t('hospital_name'), h('input', {name: 'name', value: d.name, maxlength: '60', required: true})), Object.entries(HOSPITAL_NUMBERS).map(([k, [l, a, b]]) => numberField(k, l, d[k], a, b)),
+      percentField('heating', 'heating', d.heating), percentField('interest', 'interest', d.interest, 0, 100, 0.01))),
+    box('ed_switches', h('div', {class: 'checks'}, HOSPITAL_SWITCHES.map((k) => checkField(k, 'hs_' + k, d[k])))),
+    box('ed_policies', h('div', {class: 'form2'}, Object.entries(POLICY_NUMBERS).map(([k, [a, b]]) => percentField(k, 'pol_' + k, p[k], a, b))), h('div', {class: 'checks'}, checkField('staff_allowed_to_move', 'pol_staff_allowed_to_move', p.staff_allowed_to_move))))});
   if (!r) return;
-  const all = [];
-  if (r.name.trim() !== d.name) all.push(['name', r.name.trim()]);
-  for (const k of ['reputation', 'balance', 'loan', 'value', 'cured', 'deaths', 'heating']) if (+r[k] !== d[k]) all.push([k, +r[k]]);
-  for (const k of ['opened', 'epidemics_disabled']) if (!!r[k] !== d[k]) all.push([k, !!r[k]]);
-  try { for (const [field, value] of all) await api('edit', {what: 'hospital', args: {hospital: c.id, field, value}}); if (all.length) toast(t('hospital_changed')); } finally { await loadView().catch(() => {}); }
+  const values = changed(r, {...d, ...p}, {text: ['name'], number: Object.keys(HOSPITAL_NUMBERS), percent: ['heating', 'interest', ...Object.keys(POLICY_NUMBERS)], check: [...HOSPITAL_SWITCHES, 'staff_allowed_to_move']});
+  if (Object.keys(values).length) await edit('hospital', {hospital: c.id, values});
 }
 async function changeMoney(c) {
   if (!needEditing()) return;
@@ -81,25 +83,22 @@ const companyItems = (c) => [c.name,
   [t('cheats') + '…', (ev) => popup(ev, [c.name, ...CHEATS.flatMap((g) => [...g.map((n) => [t('ch_' + n), () => cheat(c, n), HARD_CHEATS.includes(n) ? 'bad' : '']), null]).slice(0, -1)])]];
 
 /* ---- staff ---- */
+const ABILITIES = ['surgeon', 'psychiatrist', 'researcher'];
 async function editStaff(o) {
-  const r = await ask({title: o.name, ok: t('save'), fields: [numberField('wage', 'wage', o.wage, 0, 100000), numberField('skill', 'skill', Math.round(o.skill * 100), 0, 100), numberField('fatigue', 'fatigue', Math.round(o.fatigue * 100), 0, 100), numberField('happiness', 'happiness', Math.round(o.happiness * 100), 0, 100),
-    o.kind === 'Doctor' ? h('div', {class: 'row'}, ['surgeon', 'psychiatrist', 'researcher'].map((k) => h('label', {class: 'row'}, h('input', {type: 'checkbox', name: k, checked: o[k] > 0}), t(k)))) : null]});
+  const r = await ask({title: o.name, ok: t('save'), wide: true, fields: h('div', {class: 'stack'}, h('div', {class: 'form2'}, h('label', {class: 'field'}, t('name'), h('input', {name: 'name', value: o.name, maxlength: '40', required: true})), numberField('wage', 'wage', o.wage, 0, 100000),
+    percentField('skill', 'skill', o.skill), percentField('fatigue', 'fatigue', o.fatigue), percentField('happiness', 'happiness', o.happiness), hospitalField(o.hospital)),
+    o.kind === 'Doctor' ? h('div', {class: 'checks'}, ABILITIES.map((k) => checkField(k, k, o[k] > 0))) : null)});
   if (!r) return;
-  const all = [];
-  if (+r.wage !== o.wage) all.push(['wage', +r.wage]);
-  for (const k of ['skill', 'fatigue', 'happiness']) if (+r[k] !== Math.round(o[k] * 100)) all.push([k, +r[k] / 100]);
-  if (o.kind === 'Doctor') for (const k of ['surgeon', 'psychiatrist', 'researcher']) if (!!r[k] !== o[k] > 0) all.push([k, !!r[k]]);
-  for (const [field, value] of all) await api('edit', {what: 'staff', args: {item: o.id, field, value}});
-  if (all.length) toast(t('hospital_changed'));
-  await loadView();
+  const values = changed(r, o, {text: ['name'], number: ['wage', 'hospital'], percent: ['skill', 'fatigue', 'happiness'], check: o.kind === 'Doctor' ? ABILITIES : []});
+  if (Object.keys(values).length) await edit('staff', {item: o.id, values});
 }
 async function hire(place, id) {
-  const r = await ask({title: t('staff_hire'), ok: t('staff_hire'), fields: [id ? null : pickField('hospital', 'company', S.companies.map((c) => [c.id, c.name])), pickField('kind', 'kind', ['Doctor', 'Nurse', 'Handyman', 'Receptionist'].map((k) => [k, t(k)])), numberField('skill', 'skill', 60, 0, 100),
+  const r = await ask({title: t('staff_hire'), ok: t('staff_hire'), fields: [id ? null : pickField('hospital', 'company', S.companies.map((c) => [c.id, c.name])), pickField('kind', 'kind', ['Doctor', 'Nurse', 'Handyman', 'Receptionist'].map((k) => [k, t(k)])), numberField('skill', 'skill', 60, 0, 100), h('label', {class: 'field'}, t('wage'), h('input', {name: 'wage', type: 'number', min: '0', max: '100000', placeholder: t('wage_usual')})),
     h('div', {class: 'row'}, ['surgeon', 'psychiatrist', 'researcher'].map((k) => h('label', {class: 'row'}, h('input', {type: 'checkbox', name: k}), t(k))))]});
-  if (r) await edit('hire', {hospital: id || +r.hospital, kind: r.kind, skill: r.skill / 100, surgeon: !!r.surgeon, psychiatrist: !!r.psychiatrist, researcher: !!r.researcher, ...place});
+  if (r) await edit('hire', {hospital: id || +r.hospital, wage: r.wage === '' ? undefined : +r.wage, kind: r.kind, skill: r.skill / 100, surgeon: !!r.surgeon, psychiatrist: !!r.psychiatrist, researcher: !!r.researcher, ...place});
 }
 const vehicleItems = (o) => [o.name, [t('show_on_map'), () => showOnMap(o.x, o.y)], [t('live_show'), () => liveShow(o.x, o.y)], null, [t('staff_edit'), () => editStaff(o)],
-  [t('staff_rest'), async () => { await api('edit', {what: 'staff', args: {item: o.id, field: 'fatigue', value: 0}}); await edit('staff', {item: o.id, field: 'happiness', value: 1}); }], null,
+  [t('staff_rest'), () => edit('staff', {item: o.id, values: {fatigue: 0, happiness: 1}})], [t('staff_fair'), () => edit('staff', {item: o.id, field: 'fair_wage'})], [t('staff_carry'), () => { M.carry = {what: 'staff', id: o.id, name: o.name}; showOnMap(o.x, o.y); toast(t('carry_help', o.name)); }], null,
   [t('staff_fire'), async () => { if (await ask({title: t('staff_fire_ask', o.name), ok: t('staff_fire'), bad: true})) await edit('staff', {item: o.id, field: 'fire'}); }, 'bad']];
 const abilities = (o) => ['surgeon', 'psychiatrist', 'researcher'].filter((k) => o[k] > 0).map((k) => t(k)).join(', ');
 const staffTable = (rows) => dataTable('staff', rows, [['n', 'name', 'text', (o) => o.name], ['t', 'kind', 'text', (o) => t(o.kind) + (abilities(o) ? ` (${abilities(o)})` : '')], ['s', 'skill', 'num', (o) => o.skill, asPercent], ['f', 'fatigue', 'num', (o) => o.fatigue, asPercent], ['h', 'happiness', 'num', (o) => o.happiness, asPercent], ['w', 'wage', 'num', (o) => o.wage, money], ['r', 'where', 'text', (o) => o.room || t('corridor')]], vehicleItems, 'none_here');

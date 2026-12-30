@@ -1,9 +1,9 @@
 diff --git a/mp_server/corsixth_mp/admin.py b/mp_server/corsixth_mp/admin.py
 new file mode 100644
-index 0000000..95cdbb8
+index 0000000..4077858
 --- /dev/null
 +++ b/mp_server/corsixth_mp/admin.py
-@@ -0,0 +1,780 @@
+@@ -0,0 +1,792 @@
 +"""Administration of the server (THAdmin) over a local socket.
 +
 +A Unix socket (CORSIXTH_MP_ADMIN_SOCKET, off when it is not set) takes one
@@ -67,6 +67,7 @@ index 0000000..95cdbb8
 +        self.asks: dict[str, list] = {}  # id -> [future, parts]
 +        self.tickets: dict[str, dict] = {}
 +        self.bans: list[dict] = []
++        self.tags: dict[int, str] = {}  # pid -> what stands before the name in the chat
 +        self.locks: dict[str, asyncio.Lock] = {}
 +        self.admin_server: asyncio.base_events.Server | None = None
 +        folder = os.environ.get("CORSIXTH_MP_ADMIN_DIR", "").strip()
@@ -748,8 +749,19 @@ index 0000000..95cdbb8
 +                                "name": player.name})
 +        super()._disconnect(player)
 +
++    async def op_tags(self, f: dict) -> None:
++        """What stands before the names of some players in the chat: {client: tag}."""
++        self.tags = {int(k): str(v)[:12] for k, v in f["tags"].items() if v}
++
 +    def _on_chat(self, player: Player, f: dict[str, str]) -> None:
-+        super()._on_chat(player, f)
++        # (Only the lines which go out carry the tag, a player keeps the name.)
++        name, tag = player.name, self.tags.get(player.pid)
++        if tag:
++            player.name = f"{tag} {name}"
++        try:
++            super()._on_chat(player, f)
++        finally:
++            player.name = name
 +        if player.room is not None and f.get("text") and not player.is_referee:
 +            self.event("chat", {"kind": "private" if f.get("to") and f.get("team") != "1" else "team" if f.get("team") == "1" else "chat",
 +                                "room": player.room.name, "client": player.pid, "name": player.name, "bot": player.is_bot,
@@ -1274,10 +1286,10 @@ index 365426e..73ddd0f 100644
  
 diff --git a/mp_server/tests/test_admin.py b/mp_server/tests/test_admin.py
 new file mode 100644
-index 0000000..d525fdc
+index 0000000..08da7ae
 --- /dev/null
 +++ b/mp_server/tests/test_admin.py
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,83 @@
 +"""The administration socket (admin.py)."""
 +import asyncio
 +import json
@@ -1339,6 +1351,27 @@ index 0000000..d525fdc
 +        for name in ("../x", "a/b", ".hidden", ""):
 +            assert "error" in await ask(path, op="load", file=name)
 +        assert (await ask(path, op="nonsense"))["error"]
++    admin(test)
++
++
++def test_a_tag_is_only_in_the_chat(admin):
++    async def test(s, path):
++        said = []
++
++        class Room:
++            players: dict = {}
++            name = "R"
++
++            def broadcast(self, line, **kw):
++                said.append(line)
++
++        class Someone:
++            pid, name, room, peer, is_bot, is_referee = 7, "Ann", Room(), 1, False, False
++        assert (await ask(path, op="tags", tags={"7": "[Mod]", "8": ""}))["ok"]
++        s.event = lambda kind, data: kind == "chat" and said.append(data["name"])
++        s.hospital_of = lambda room, peer: 1
++        s._on_chat(Someone, {"text": "hello"})
++        assert "[Mod]" in str(said[0]) and said[1] == "Ann" and Someone.name == "Ann" and 8 not in s.tags
 +    admin(test)
 diff --git a/mp_server/tests/test_room_store.py b/mp_server/tests/test_room_store.py
 new file mode 100644
@@ -1589,10 +1622,10 @@ index 39791fa..3dc3ede 100644
      for n in pairs(experts) do names[#names + 1] = n end
 diff --git a/scripts/multiplayer/referee_admin.lua b/scripts/multiplayer/referee_admin.lua
 new file mode 100644
-index 0000000..a63c023
+index 0000000..d0bc5f9
 --- /dev/null
 +++ b/scripts/multiplayer/referee_admin.lua
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,1206 @@
 +-- THAdmin: questions about the referee's game and changes of it.
 +--
 +-- The server sends ADMIN lines (id, part, parts, d = JSON {op=..., edit=true
@@ -1729,6 +1762,7 @@ index 0000000..a63c023
 +local STAFF = {Doctor = true, Nurse = true, Handyman = true, Receptionist = true}
 +local function is_staff(e) return e.profile ~= nil and STAFF[e.humanoid_class] or (e.profile and class.is(e, Staff)) end
 +
++local function cheat_on(h, name) return h.hosp_cheats and h.hosp_cheats:isCheatActive(name) and true or false end
 +local function hospital_info(i, h)
 +  local staff = {Doctor = 0, Nurse = 0, Handyman = 0, Receptionist = 0}
 +  local wages = 0
@@ -1753,7 +1787,11 @@ index 0000000..a63c023
 +    away = h.mp_player_away and true or false, bot = coop and coop.bot_hospitals and coop.bot_hospitals[i] or false,
 +    heating = h.heating and h.heating.radiator_heat or 0, boiler = h.heating and h.heating.heating_broke and true or false,
 +    epidemics_disabled = h.epidemics_disabled and true or false, epidemic = h.epidemic ~= nil,
-+    ratholes = #(h.ratholes or {}), interest = h.interest_rate, percentage_cured = whole(h.percentage_cured)}
++    ratholes = #(h.ratholes or {}), interest = h.interest_rate, percentage_cured = whole(h.percentage_cured),
++    emergency = h.emergency ~= nil, smear = h.mp_smear ~= nil,
++    invulnerable_machines = cheat_on(h, "invulnerable_machines"), no_rest = cheat_on(h, "no_rest_cheat"), queuejump = cheat_on(h, "queuejump"),
++    policies = {send_home = h.policies.send_home, guess_cure = h.policies.guess_cure, stop_procedure = h.policies.stop_procedure,
++      goto_staffroom = h.policies.goto_staffroom, staff_allowed_to_move = h.policies.staff_allowed_to_move and true or false}}
 +end
 +
 +local function staff_info(s)
@@ -1769,7 +1807,7 @@ index 0000000..a63c023
 +
 +local function patient_info(p)
 +  local a = p.attributes or {}
-+  return {id = id_of(p), hospital = index_of(p.hospital), disease = p.disease and text(p.disease.name) or "", x = p.tile_x, y = p.tile_y,
++  return {id = id_of(p), hospital = index_of(p.hospital), disease = p.disease and text(p.disease.name) or "", disease_id = p.disease and p.disease.id or "", x = p.tile_x, y = p.tile_y,
 +    health = a.health or 0, happiness = a.happiness or 0, thirst = a.thirst or 0, warmth = a.warmth or 0,
 +    diagnosed = p.diagnosed and true or false, progress = p.diagnosis_progress or 0, cured = p.cured and true or false,
 +    going_home = p.going_home and true or false, dead = p.dead and true or false, infected = p.infected and true or false,
@@ -1779,7 +1817,7 @@ index 0000000..a63c023
 +local function room_info(n, r)
 +  local queue = r.door and r.door.queue
 +  return {id = n, hospital = index_of(r.hospital), kind = r.room_info.id, name = text(r.room_info.name), x = r.x, y = r.y, w = r.width, h = r.height,
-+    queue = queue and queue:reportedSize() or 0, crashed = r.crashed and true or false, active = r.is_active ~= false,
++    queue = queue and queue:reportedSize() or 0, queue_max = queue and queue.max_size or 0, crashed = r.crashed and true or false, active = r.is_active ~= false,
 +    door_x = r.door and r.door.tile_x, door_y = r.door and r.door.tile_y}
 +end
 +
@@ -1861,7 +1899,7 @@ index 0000000..a63c023
 +    if c.disease then
 +      out[#out + 1] = {id = id, name = text(c.disease.name), price = c.price, reputation = c.reputation, discovered = c.discovered and true or false,
 +        effectiveness = c.cure_effectiveness, recoveries = c.recoveries, fatalities = c.fatalities, money = whole(c.money_earned),
-+        pseudo = c.pseudo and true or false}
++        pseudo = c.pseudo and true or false, drug = c.drug and true or false, drug_cost = c.drug_cost or 0, concentrate = c.concentrate_research and true or false}
 +    end
 +  end
 +  table.sort(out, function(a, b) return a.name < b.name end)
@@ -1876,6 +1914,50 @@ index 0000000..a63c023
 +  local cheats = list()
 +  for _, c in ipairs(Cheats(world().hospitals[1]).cheat_list) do cheats[#cheats + 1] = c.name end
 +  return {rooms = rooms, objects = objects, diseases = diseases, cheats = cheats}
++end
++
++-- Research: the four areas and all that can be found or improved.
++local AREAS = {"cure", "diagnosis", "drugs", "improvements", "specialisation"}
++local function thing_name(o)
++  return o and not o.dummy and text(o.name or o.disease and o.disease.name) or ""
++end
++function ask.research(f)
++  local r = hospital(f).research
++  local areas, items = list(), list()
++  for _, a in ipairs(AREAS) do
++    local p = r.research_policy[a]
++    areas[#areas + 1] = {id = a, share = p.frac or 0, now = thing_name(p.current)}
++  end
++  for o, p in pairs(r.research_progress) do
++    if o.research_category and o.id then
++      items[#items + 1] = {id = o.id, name = text(o.name), area = o.research_category, discovered = p.discovered and true or false,
++        points = whole(p.points), needed = whole(select(2, pcall(r.getResearchRequired, r, o))), strength = o.default_strength and p.start_strength or 0, cost = whole(p.cost)}
++    end
++  end
++  table.sort(items, function(a, b) return a.name < b.name end)
++  return {areas = areas, items = items, built = hospital(f).research_dep_built and true or false}
++end
++
++-- What belongs to the whole game: its switches and the goals of the level.
++function ask.world()
++  local w, goals = world(), list()
++  for kind, groups in pairs({win = w.endconditions.win_goals or {}, lose = w.endconditions.lose_goals or {}}) do
++    for group, set in pairs(groups) do
++      for name, g in pairs(set) do
++        goals[#goals + 1] = {kind = kind, group = group, name = name, value = g[kind .. "_value"], least = g.max_min == 1}
++      end
++    end
++  end
++  table.sort(goals, function(a, b)
++    if a.kind ~= b.kind then return a.kind > b.kind end
++    if a.group ~= b.group then return a.group < b.group end
++    return a.name < b.name
++  end)
++  local first = w.hospitals[1]
++  return {date = date_text(), goals = goals, free_build = w.free_build_mode and true or false, spawn_rate = w.spawn_rate or 0,
++    earthquakes_off = w.earthquake and w.earthquake.disabled and true or false, earthquake = w.earthquake and w.earthquake.active and true or false,
++    -- (the game keeps these two with the first hospital, but they count for everybody)
++    super_doctor = cheat_on(first, "super_doctor"), many_patients = cheat_on(first, "spawn_rate_cheat")}
 +end
 +
 +-- The whole map for the browser, which draws it from the game's own pictures:
@@ -1949,43 +2031,133 @@ index 0000000..a63c023
 +-- Everybody waits until all have read the briefing or the annual report: go on.
 +function change.skip_wait() if not world().mp_hold then refuse("refused") end world().mp_hold = nil end
 +
-+local LIMITS = {balance = {-1e9, 1e9}, loan = {0, 1e8}, value = {0, 1e9}, reputation = {0, 1000}, deaths = {0, 1e6}, cured = {0, 1e6},
-+  heating = {0, 1}, interest = {0, 1}, visitors = {0, 1e7}}
-+function change.hospital(f)
-+  local h, v = hospital(f), f.value
-+  local lim = LIMITS[f.field]
-+  if lim then
-+    v = tonumber(v)
-+    if not v or v < lim[1] or v > lim[2] then refuse("bad_value") end
++-- One change of a list of things: f.item, f.items, or all of f.hospital (0: of
++-- everybody), f.kind only. Of many, those which cannot be changed are left out.
++local function each(f, all, do_one)
++  numbered()
++  if f.item then return do_one(all(f.item)) end
++  local n, left, why = 0, 0, nil
++  local wanted
++  if f.items then
++    wanted = {}
++    for _, id in ipairs(f.items) do wanted[id] = true end
 +  end
-+  if f.field == "name" then
++  for _, e in ipairs(all(nil, f)) do
++    if not wanted or wanted[id_of(e)] then
++      local ok, err = pcall(do_one, e)
++      if ok then n = n + 1
++      elseif type(err) == "table" then left, why = left + 1, err
++      else error(err, 0) end
++    end
++  end
++  if n == 0 and why then error(why, 0) end
++  return {changed = n, left = left}
++end
++local function in_hospital(e, f)
++  return not f.hospital or f.hospital == 0 or f.items or f.hospital == index_of(e.hospital)
++end
++local function number(v, low, high)
++  v = tonumber(v)
++  if not v or v < low or v > high then refuse("bad_value") end
++  return v
++end
++-- {field, value} or {values = {field = value, ...}}, in a fixed order.
++local function fields(f)
++  if not f.values then return {{f.field, f.value}} end
++  local out = {}
++  for k, v in pairs(f.values) do out[#out + 1] = {k, v} end
++  table.sort(out, function(a, b) return a[1] < b[1] end)
++  if #out == 0 then refuse("bad_value") end
++  return out
++end
++
++local function set_cheat(h, name, on)
++  local cheats = h.hosp_cheats or refuse("not_available")
++  if name == "no_rest_cheat" and on then cheats:noRestOn()
++  else cheats.active_cheats[name] = on and true or nil end
++end
++local function fix_boiler(h)
++  local heat = h.heating
++  if heat.heating_broke then
++    heat.radiator_heat = heat.saved_radiator_heat or 0.5
++    heat.heating_broke = false
++  end
++end
++
++local LIMITS = {balance = {-1e9, 1e9}, loan = {0, 1e8}, value = {0, 1e9}, reputation = {0, 1000}, deaths = {0, 1e6}, cured = {0, 1e6},
++  heating = {0, 1}, interest = {0, 1}, visitors = {0, 1e7}, not_cured = {0, 1e6}, explosions = {0, 1e6}}
++local PLAIN = {deaths = "num_deaths", cured = "num_cured", visitors = "num_visitors", not_cured = "not_cured", explosions = "num_explosions",
++  loan = "loan", value = "value"}
++local POLICIES = {send_home = {0, 1}, guess_cure = {0, 1}, stop_procedure = {1, 2}, goto_staffroom = {0, 1}}
++local SWITCHES = {invulnerable_machines = "invulnerable_machines", no_rest = "no_rest_cheat", queuejump = "queuejump"}
++local function set_hospital(h, field, v)
++  local lim = LIMITS[field]
++  if lim then v = number(v, lim[1], lim[2]) end
++  if field == "name" then
 +    if type(v) ~= "string" or v == "" or #v > 60 then refuse("bad_value") end
 +    h.name = v
-+  elseif f.field == "balance" then
++  elseif PLAIN[field] then
++    h[PLAIN[field]] = whole(v)
++    if field == "deaths" or field == "cured" or field == "not_cured" then h:updatePercentages() end
++  elseif field == "balance" then
 +    -- (Not a transaction: the bank's list would have no word for it.)
 +    h.balance = whole(v)
-+  elseif f.field == "reputation" then
++  elseif field == "reputation" then
 +    h.reputation_account.credit = h.reputation_account.weight * v / 500
 +    h:updateReputation()
 +    h.reputation = whole(v)
-+  elseif f.field == "heating" then h.heating.radiator_heat = v
-+  elseif f.field == "boiler" then
-+    h.heating.heating_broke = v and true or nil
-+    if not v then h.heating.curr_setting = nil end
-+  elseif f.field == "interest" then h.interest_rate = v
-+  elseif f.field == "deaths" then h.num_deaths = whole(v)
-+  elseif f.field == "cured" then h.num_cured = whole(v)
-+  elseif f.field == "visitors" then h.num_visitors = whole(v)
-+  elseif f.field == "epidemics_disabled" then
-+    if v and h.cancelEpidemics then h:cancelEpidemics() end
++  elseif field == "heating" then
++    if h.heating.heating_broke then h.heating.saved_radiator_heat = v else h.heating.radiator_heat = v end
++  elseif field == "boiler" then
++    if not v then fix_boiler(h)
++    elseif not h.heating.heating_broke then
++      local ok = corsixth.require("mp_sabotage").breakBoiler(world(), h, 1)
++      if not ok then refuse("no_radiators") end
++    end
++  elseif field == "interest" then
++    h.overdraft_interest_rate = h.overdraft_interest_rate + v - h.interest_rate
++    h.interest_rate = v
++  elseif field == "epidemics_disabled" then
++    if v then h:cancelEpidemics() end
 +    h.epidemics_disabled = v and true or false
-+  elseif f.field == "opened" then h.opened = v and true or false
-+  elseif f.field == "loan" or f.field == "value" then h[f.field] = whole(v)
++  elseif field == "opened" then
++    if v and not h.opened then h.mp_opening = nil h:open() else h.opened = v and true or false end
++  elseif SWITCHES[field] then set_cheat(h, SWITCHES[field], v)
++  elseif field == "staff_allowed_to_move" then h.policies[field] = v and true or false
++  elseif POLICIES[field] then
++    h.policies[field] = number(v, POLICIES[field][1], POLICIES[field][2])
++    if h.policies.send_home > h.policies.guess_cure then refuse("bad_value") end
 +  else refuse("bad_value") end
-+  return hospital_info(index_of(h), h)
++end
++local function hospitals_of(f)
++  if f.hospital ~= 0 then return {hospital(f)} end
++  local out = {}
++  for _, h in ipairs(world().hospitals) do if h.is_in_world ~= false then out[#out + 1] = h end end
++  return out
++end
++function change.hospital(f)
++  local info
++  for _, h in ipairs(hospitals_of(f)) do
++    -- (The two shares of the policy hold each other in bounds: the upper one goes first when they rise.)
++    if f.values and f.values.guess_cure then h.policies.guess_cure = 1 end
++    for _, x in ipairs(fields(f)) do if x[1] ~= "guess_cure" then set_hospital(h, x[1], x[2]) end end
++    for _, x in ipairs(fields(f)) do if x[1] == "guess_cure" then set_hospital(h, x[1], x[2]) end end
++    info = hospital_info(index_of(h), h)
++  end
++  return info
 +end
 +
 +function change.cheat(f)
++  if f.hospital == 0 then
++    -- (For everybody: those who cannot have it are left out.)
++    local n, why = 0, nil
++    for _, h in ipairs(hospitals_of(f)) do
++      local ok, err = pcall(change.cheat, {hospital = index_of(h), name = f.name, value = f.value})
++      if ok then n = n + 1 elseif type(err) == "table" then why = err else error(err, 0) end
++    end
++    if n == 0 and why then error(why, 0) end
++    return {changed = n}
++  end
 +  local h = hospital(f)
 +  local cheats = h.hosp_cheats or Cheats(h)
 +  if f.name == "money" and f.value then h:receiveMoney(whole(f.value), "THAdmin") return end
@@ -2010,32 +2182,59 @@ index 0000000..a63c023
 +  refuse("bad_value")
 +end
 +
-+function change.staff(f)
-+  numbered()
-+  local s = find(f.item, "no_staff")
-+  local p = s.profile or refuse("no_staff")
-+  local v = f.value
-+  if f.field == "fire" then s.message_callback = nil s:fire() return end
-+  if f.field == "wage" then
-+    if whole(v) < 0 or whole(v) > 100000 then refuse("bad_value") end
-+    p.wage = whole(v)
++local function all_staff(id, f)
++  if id then
++    local s = find(id, "no_staff")
++    return s.profile and is_staff(s) and s or refuse("no_staff")
++  end
++  local out = {}
++  for _, h in ipairs(world().hospitals) do
++    for _, s in ipairs(h.staff or {}) do
++      if s.profile and not s.fired and in_hospital(s, f) and (not f.kind or f.kind == "" or f.kind == s.profile.humanoid_class) then out[#out + 1] = s end
++    end
++  end
++  return out
++end
++local function set_staff(s, field, v)
++  local p = s.profile
++  if field == "fire" then s.message_callback = nil s:fire()
++  elseif field == "name" then
++    if type(v) ~= "string" or v == "" or #v > 40 then refuse("bad_value") end
++    local first, rest = v:match("^(%S+)%.%s+(.+)$")
++    p.initial, p.name = first or v:match("^[%z\1-\127\194-\244][\128-\191]*"), rest or v
++  elseif field == "wage" then
++    p.wage = whole(number(v, 0, 100000))
 +    s.quitting_in = nil
-+  elseif f.field == "skill" then
-+    if v < 0 or v > 1 then refuse("bad_value") end
-+    p:setSkill(v)
++  elseif field == "fair_wage" then
++    p.wage = math.max(p.wage, p:getFairWage())
++    s.quitting_in = nil
++  elseif field == "skill" then
++    p:setSkill(number(v, 0, 1))
 +    if p.humanoid_class == "Doctor" and s.updateStaffTitle then s:updateStaffTitle() end
-+  elseif f.field == "fatigue" or f.field == "happiness" then
-+    if v < 0 or v > 1 then refuse("bad_value") end
-+    s.attributes[f.field] = v
-+    if f.field == "fatigue" and v < 0.5 then s:setMood("tired", "deactivate") end
-+  elseif f.field == "surgeon" or f.field == "psychiatrist" or f.field == "researcher" then
++  elseif field == "fatigue" or field == "happiness" then
++    s.attributes[field] = number(v, 0, 1)
++    if field == "fatigue" and v < 0.5 then s:setMood("tired", "deactivate") end
++  elseif field == "surgeon" or field == "psychiatrist" or field == "researcher" then
 +    if p.humanoid_class ~= "Doctor" then refuse("bad_value") end
-+    p["is_" .. f.field] = v and 1 or 0
++    p["is_" .. field] = v and 1 or 0
 +    if s.updateStaffTitle then s:updateStaffTitle() end
-+  elseif f.field == "hospital" then
-+    refuse("not_available")
++  elseif field == "hospital" then
++    local to = world().hospitals[tonumber(v) or 0]
++    if not to or to.is_in_world == false then refuse("no_hospital") end
++    if to == s.hospital then return end
++    if s.fired or s.pickup or s.mp_in_transit or s.mp_saboteur then refuse("refused", "busy") end
++    local ok, why = MultiplayerSession.transferStaff(world(), s.hospital, to, s, true)
++    if not ok then refuse("refused", why) end
++  elseif field == "move" then
++    local ok, why = TheApp.mp_session.handlers.move_staff(world(), {staff = id_of(s), hospital = index_of(s.hospital), x = v.x, y = v.y})
++    if not ok then refuse("refused", why) end
 +  else refuse("bad_value") end
-+  return staff_info(s)
++end
++function change.staff(f)
++  return each(f, all_staff, function(s)
++    for _, x in ipairs(fields(f)) do set_staff(s, x[1], x[2]) end
++    return s.hospital and staff_info(s) or nil
++  end)
 +end
 +
 +function change.hire(f)
@@ -2049,8 +2248,12 @@ index 0000000..a63c023
 +  else
 +    profile:init(f.skill or 0.6)
 +  end
-+  if f.wage then profile.wage = whole(f.wage) end
++  if f.wage then profile.wage = whole(number(f.wage, 0, 100000)) end
 +  local x, y = whole(f.x), whole(f.y)
++  if not f.x then
++    x, y = MultiplayerSession.arrivalTile(w, h)
++    if not x then refuse("bad_tile") end
++  end
 +  if x < 1 or y < 1 or x > w.map.width or y > w.map.height or not w.map.th:getCellFlags(x, y).passable or not h:isInHospital(x, y) then refuse("bad_tile") end
 +  local staff = w:newEntity(kind, 2)
 +  staff:setProfile(profile)
@@ -2062,51 +2265,126 @@ index 0000000..a63c023
 +  return staff_info(staff)
 +end
 +
-+function change.patient(f)
-+  numbered()
-+  local p = find(f.item, "no_patient")
-+  if not class.is(p, Patient) then refuse("no_patient") end
-+  local v = f.value
-+  if f.field == "cure" then
++local function all_patients(id, f)
++  if id then
++    local p = find(id, "no_patient")
++    return class.is(p, Patient) and p or refuse("no_patient")
++  end
++  local out = {}
++  for _, e in ipairs(world().entities) do
++    if class.is(e, Patient) and e.hospital and not e.dead and not e.going_home and in_hospital(e, f) then out[#out + 1] = e end
++  end
++  return out
++end
++local function disease_of(id)
++  for _, d in ipairs(TheApp.diseases) do if d.id == id and not d.pseudo then return d end end
++  refuse("bad_value")
++end
++local ILLNESS = {health = true, happiness = true, thirst = true, warmth = true, toilet_need = true}
++local function set_patient(p, field, v)
++  if p.dead then refuse("refused", "dead") end
++  if field == "cure" then
 +    if p.cured or p.going_home then refuse("refused") end
 +    p:cure()
 +    p:goHome("cured", p.disease.id)
-+  elseif f.field == "send_home" then p:goHome("kicked")
-+  elseif f.field == "diagnose" then p:setDiagnosed()
-+  elseif f.field == "kill" then p:setHospital(p.hospital) p:die()
-+  elseif f.field == "health" or f.field == "happiness" or f.field == "thirst" or f.field == "warmth" then
-+    if v < 0 or v > 1 then refuse("bad_value") end
-+    p.attributes[f.field] = v
++  elseif field == "send_home" then
++    if p.going_home then refuse("refused") end
++    p:goHome("kicked")
++  elseif field == "diagnose" then
++    if not p.diagnosed then p:setDiagnosed() end
++  elseif field == "progress" then
++    p.diagnosis_progress = math.min(p.hospital.policies.stop_procedure, number(v, 0, 2))
++    p:updateDynamicInfo()
++  elseif field == "kill" then p:setHospital(p.hospital) p:die()
++  elseif ILLNESS[field] then p.attributes[field] = number(v, 0, 1)
++  elseif field == "heal" then
++    p.attributes.health, p.attributes.happiness, p.attributes.thirst, p.attributes.toilet_need = 1, 1, 0, 0
++  elseif field == "disease" then
++    local d = disease_of(v)
++    if d == p.disease then return end
++    -- (Its look changes, and with it all its movements: only somebody who walks about, who then begins at the reception.)
++    if p:getRoom() or p.going_home or p.cured or p.is_emergency or p.infected or p.mp_in_transit then refuse("refused", "busy") end
++    if d.only_emergency or not world().available_diseases[d.id] then refuse("bad_value") end
++    p:setDisease(d)
++    p:setNextAction(SeekReceptionAction())
++  elseif field == "reception" then
++    if p.going_home then refuse("refused") end
++    p:setNextAction(SeekReceptionAction())
++  elseif field == "hospital" then
++    local to = world().hospitals[tonumber(v) or 0]
++    if not to or to.is_in_world == false then refuse("no_hospital") end
++    if to == p.hospital then return end
++    local ok, why = MultiplayerSession.transferPatient(world(), p.hospital, to, p)
++    if not ok then refuse("refused", why) end
 +  else refuse("bad_value") end
++end
++function change.patient(f)
++  return each(f, all_patients, function(p) for _, x in ipairs(fields(f)) do set_patient(p, x[1], x[2]) end end)
 +end
 +
 +function change.spawn(f)
-+  local h = hospital(f)
-+  for _ = 1, math.min(50, math.max(1, whole(f.count or 1))) do
-+    local p = world():spawnPatient(h)
-+    if p and f.disease and f.disease ~= "" then
-+      for _, d in ipairs(TheApp.diseases) do if d.id == f.disease then p:setDisease(d) end end
++  local d = f.disease and f.disease ~= "" and disease_of(f.disease)
++  for _, h in ipairs(hospitals_of(f)) do
++    for _ = 1, math.min(50, math.max(1, whole(f.count or 1))) do
++      local p = world():spawnPatient(h)
++      if p and d then p:setDisease(d) end
 +    end
 +  end
 +end
 +
-+function change.machine(f)
-+  numbered()
-+  local m = find(f.item, "no_machine")
-+  if not class.is(m, Machine) then refuse("no_machine") end
-+  if f.field == "repair" then m:machineRepaired(m:getRoom(), false)
-+  elseif f.field == "replace" then m:replaceMachine(0)
-+  elseif f.field == "strength" then
-+    if whole(f.value) < 1 or whole(f.value) > 99 then refuse("bad_value") end
-+    m.strength = whole(f.value)
-+  elseif f.field == "used" then
-+    if whole(f.value) < 0 or whole(f.value) >= m.strength then refuse("bad_value") end
-+    m.times_used = whole(f.value)
-+  elseif f.field == "explode" then
-+    local r = m:getRoom() or refuse("refused")
-+    m:explodeMachine(r)
++local function all_machines(id, f)
++  if id then
++    local m = find(id, "no_machine")
++    return class.is(m, Machine) and m or refuse("no_machine")
++  end
++  local out = {}
++  for _, e in ipairs(world().entities) do if class.is(e, Machine) and e:getRoom() and not e:getRoom().crashed and in_hospital(e, f) then out[#out + 1] = e end end
++  return out
++end
++local function set_machine(m, field, v)
++  if field == "repair" then m:machineRepaired(m:getRoom(), false)
++  elseif field == "replace" then m:replaceMachine(0)
++  elseif field == "strength" then
++    m.strength = whole(number(v, 1, 99))
++    m.times_used = math.min(m.times_used or 0, m.strength - 1)
++  elseif field == "used" then m.times_used = whole(number(v, 0, m.strength - 1))
++  elseif field == "explode" then m:explodeMachine(m:getRoom() or refuse("refused"))
 +  else refuse("bad_value") end
-+  if m.updateDynamicInfo and not m.crashed then pcall(m.updateDynamicInfo, m) end
++end
++function change.machine(f)
++  return each(f, all_machines, function(m)
++    for _, x in ipairs(fields(f)) do set_machine(m, x[1], x[2]) end
++    if m.updateDynamicInfo and not m.crashed then pcall(m.updateDynamicInfo, m) end
++  end)
++end
++
++function change.room(f)
++  local w = world()
++  local n = tonumber(f.item) or 0
++  local r = w.rooms[n]
++  if not r or not r.room_info then refuse("no_item") end
++  local queue = r.door and r.door.queue
++  if f.field == "queue_max" then
++    if not queue then refuse("refused") end
++    queue.max_size = whole(number(f.value, 0, 30))
++  elseif f.field == "queue_home" then
++    -- (Everybody who waits at the door goes home.)
++    local gone = {}
++    if queue then for i = 1, queue:size() do local p = queue[i] if p and class.is(p, Patient) and not p.going_home then gone[#gone + 1] = p end end end
++    for _, p in ipairs(gone) do p:goHome("kicked") end
++    return {changed = #gone}
++  elseif f.field == "destroy" then
++    if r.crashed or not r.is_active or r.mp_edit or w.mp_furnishing and w.mp_furnishing[n] then refuse("refused") end
++    local m = r.getRoomMachine and r:getRoomMachine()
++    if m then m:explodeMachine(r) else r:crashRoom() end
++  elseif f.field == "clear" then
++    if not r.crashed then refuse("refused") end
++    local h = r.hospital
++    local balance, value = h.balance, h.value
++    local ok, why = TheApp.mp_session.handlers.remove_crashed_room(w, {room = n, hospital = index_of(h)})
++    if not ok then refuse("refused", why) end
++    h.balance, h.value = balance, value -- (the administration does not charge for it)
++  else refuse("bad_value") end
 +end
 +
 +function change.plot(f)
@@ -2134,6 +2412,16 @@ index 0000000..a63c023
 +    w:destroyEntity(e)
 +    return
 +  end
++  if f.field == "move" then
++    numbered()
++    local e = find(f.item)
++    if not e.object_type or not e.tile_x then refuse("no_item") end
++    local owner = world().hospitals[world().map.th:getCellFlags(e.tile_x, e.tile_y).owner or 0] or refuse("no_hospital")
++    local ok, why = TheApp.mp_session.handlers.move_object(w, {object = id_of(e), hospital = index_of(owner), x = whole(f.x), y = whole(f.y),
++      orientation = f.direction or e.direction})
++    if not ok then refuse("refused", why) end
++    return
++  end
 +  local h, x, y = hospital(f), whole(f.x), whole(f.y)
 +  local kind
 +  for _, o in pairs(TheApp.objects) do if o.id == f.kind then kind = o end end
@@ -2142,29 +2430,174 @@ index 0000000..a63c023
 +  w:newObject(f.kind, x, y, f.direction or "north", nil, h)
 +end
 +
++-- Tidying up: litter by itself, f.all also waters the plants and drives the rats out.
 +function change.litter(f)
-+  local h = hospital(f)
 +  local n = 0
-+  for i = #world().entities, 1, -1 do
-+    local e = world().entities[i]
-+    if e.object_type and e.object_type.id == "litter" and e.tile_x and h:isInHospital(e.tile_x, e.tile_y) then
-+      e:remove()
-+      n = n + 1
++  for _, h in ipairs(hospitals_of(f)) do
++    for i = #world().entities, 1, -1 do
++      local e = world().entities[i]
++      if e.object_type and e.object_type.id == "litter" and e.tile_x and h:isInHospital(e.tile_x, e.tile_y) then
++        e:remove()
++        n = n + 1
++      elseif f.all and e.object_type and e.object_type.id == "plant" and e.hospital == h and e.current_state > 0 then
++        e:restoreToFullHealth()
++      elseif f.all and class.is(e, Rat) and e.hospital == h then
++        world():destroyEntity(e)
++      end
++    end
++    if f.all then
++      for i = #h.ratholes, 1, -1 do h:removeRathole(h.ratholes[i]) end
 +    end
 +  end
 +  return {removed = n}
 +end
 +
-+function change.disease(f)
-+  local c = hospital(f).disease_casebook[f.item] or refuse("bad_value")
-+  if f.field == "price" then
-+    if f.value < 0.5 or f.value > 2 then refuse("bad_value") end
-+    c.price = f.value
-+  elseif f.field == "effectiveness" then
-+    if f.value < 0 or f.value > 100 then refuse("bad_value") end
-+    c.cure_effectiveness = f.value
-+  elseif f.field == "discover" then hospital(f).research:discoverDisease(c.disease)
++local function set_disease(h, c, field, v)
++  if field == "price" then c.price = number(v, 0.5, 2)
++  elseif field == "effectiveness" then c.cure_effectiveness = number(v, 0, 100)
++  elseif field == "drug_cost" then
++    if not c.drug then refuse("bad_value") end
++    c.drug_cost = whole(number(v, 0, 10000))
++  elseif field == "discover" then
++    if not c.discovered and not c.pseudo then h.research:discoverDisease(c.disease) end
++  elseif field == "concentrate" then
++    if (c.concentrate_research and true or false) ~= (v and true or false) then
++      if not h:canConcentrateResearch(c.disease.id) then refuse("refused") end
++      h.research:concentrateResearch(c.disease.id)
++    end
 +  else refuse("bad_value") end
++end
++-- One disease (item), or all of a hospital (0: of everybody).
++function change.disease(f)
++  for _, h in ipairs(hospitals_of(f)) do
++    local ids = {}
++    if f.item then
++      if not h.disease_casebook[f.item] then refuse("bad_value") end
++      ids[1] = f.item
++    else
++      for id, c in pairs(h.disease_casebook) do if c.disease then ids[#ids + 1] = id end end
++      table.sort(ids)
++    end
++    for _, id in ipairs(ids) do
++      local c = h.disease_casebook[id]
++      for _, x in ipairs(fields(f)) do
++        if f.item or x[1] ~= "drug_cost" or c.drug then set_disease(h, c, x[1], x[2]) end
++      end
++    end
++  end
++end
++
++local function discover_all(h)
++  local r = h.research
++  for _, d in ipairs(TheApp.objects) do
++    local p = r.research_progress[d]
++    if p and d.research_category and not p.discovered then r:discoverObject(d) end
++  end
++  for _, d in ipairs(TheApp.diseases) do
++    local c = h.disease_casebook[d.id]
++    if c and not c.pseudo and not c.discovered then r:discoverDisease(d) end
++  end
++end
++local function undiscovered(h)
++  for o, p in pairs(h.research.research_progress) do if o.research_category and not p.discovered then return true end end
++  for _, c in pairs(h.disease_casebook) do if not c.pseudo and not c.discovered then return true end end
++  return false
++end
++function change.research(f)
++  for _, h in ipairs(hospitals_of(f)) do
++    local r = h.research
++    if f.field == "all" then discover_all(h)
++    elseif f.field == "share" then
++      -- (All shares at once: together at most 100.)
++      local sum = 0
++      for _, a in ipairs(AREAS) do sum = sum + number(f.values[a] or 0, 0, 100) end
++      if sum > 100 then refuse("bad_value") end
++      for _, a in ipairs(AREAS) do
++        local p, v = r.research_policy[a], whole(f.values[a] or 0)
++        if v > (p.frac or 0) and not p.current then refuse("refused", a) end
++        p.frac = v
++      end
++      r.research_policy.total = sum
++    else
++      local o
++      for _, x in ipairs(TheApp.objects) do if x.id == f.item then o = x end end
++      local p = o and r.research_progress[o] or refuse("bad_value")
++      for _, x in ipairs(fields(f)) do
++        if x[1] == "discover" then if not p.discovered then r:discoverObject(o) end
++        elseif x[1] == "strength" then
++          if not o.default_strength then refuse("bad_value") end
++          p.start_strength = whole(number(x[2], 1, 99))
++        elseif x[1] == "cost" then p.cost = whole(number(x[2], 0, 1e6))
++        elseif x[1] == "points" then p.points = whole(number(x[2], 0, 1e7))
++        else refuse("bad_value") end
++      end
++    end
++  end
++end
++
++function change.emergency(f)
++  local h, d = hospital(f), f.disease and f.disease ~= "" and disease_of(f.disease)
++  if h.emergency or h.mp_emergency_timer then refuse("refused", "emergency") end
++  if not d then
++    local known = {}
++    for _, x in ipairs(world().available_diseases) do
++      local c = h.disease_casebook[x.id]
++      if c and c.discovered and x.emergency_number then known[#known + 1] = TheApp.diseases[x.id] end
++    end
++    if #known == 0 then refuse("refused", "no known disease") end
++    d = known[math.random(1, #known)]
++  end
++  if not h.disease_casebook[d.id] then refuse("bad_value") end
++  local e = h:createEmergency({disease = d, victims = whole(number(f.count or 4, 1, 30)), bonus = whole(number(f.bonus or 1000, 0, 1e6)),
++    percentage = number(f.percentage or 0.75, 0.01, 1), killed_emergency_patients = 0, cured_emergency_patients = 0})
++  if e then refuse("refused", e) end
++end
++-- Disasters: rats, epidemic, smear (stronger with f.level, 1 to 3).
++function change.trouble(f)
++  local level, tricks = whole(number(f.level or 1, 1, 3)), corsixth.require("mp_sabotage")
++  for _, h in ipairs(hospitals_of(f)) do
++    local ok, why
++    if f.kind == "rats" then ok, why = tricks.ratAttack(world(), h, level)
++    elseif f.kind == "smear" then
++      if world().mp_coop then ok, why = tricks.smear(world(), h, level) end
++    elseif f.kind == "smear_end" then h.mp_smear, ok = nil, true
++    elseif f.kind == "epidemic_end" then h:cancelEpidemics() ok = true
++    elseif f.kind == "epidemic" then
++      if h.epidemics_disabled then refuse("refused", "epidemics are off") end
++      if h.epidemic or #h.future_epidemics_pool > 0 then refuse("refused", "epidemic") end
++      if not h:hasReceptionDesk(true) then refuse("refused", "no staffed reception desk") end
++      ok, why = tricks.startEpidemic(world(), h, level)
++    else refuse("bad_value") end
++    if not ok then refuse("refused", why) end
++  end
++end
++
++function change.world(f)
++  local w = world()
++  for _, x in ipairs(fields(f)) do
++    local k, v = x[1], x[2]
++    if k == "earthquakes_off" then w.earthquake.disabled = v and true or false
++    elseif k == "spawn_rate" then w.spawn_rate = number(v, 0, 100)
++    elseif k == "super_doctor" then
++      if cheat_on(w.hospitals[1], k) ~= (v and true or false) then
++        if v then w.hospitals[1].hosp_cheats:superDoctorOn() else w.hospitals[1].hosp_cheats:superDoctorOff() end
++      end
++    elseif k == "many_patients" then set_cheat(w.hospitals[1], "spawn_rate_cheat", v)
++    elseif k == "new_staff" then w:makeAvailableStaff(w.game_date:monthOfGame())
++    else refuse("bad_value") end
++  end
++end
++-- A goal of the level: its number, or away with it.
++function change.goal(f)
++  local e = world().endconditions
++  local groups = f.kind == "win" and e.win_goals or f.kind == "lose" and e.lose_goals or refuse("bad_value")
++  local set = groups[tonumber(f.group) or 0]
++  if not set or not set[f.name] then refuse("bad_value") end
++  if f.remove then
++    set[f.name] = nil
++    -- (An empty set would count as reached.)
++    if not next(set) then groups[tonumber(f.group)] = nil end
++  else set[f.name][f.kind .. "_value"] = number(f.value, -1e9, 1e9) end
 +end
 +
 +function change.date(f) if f.value == "month" then world():setEndMonth() elseif f.value == "year" then world():setEndYear() else refuse("bad_value") end end
@@ -2172,6 +2605,111 @@ index 0000000..a63c023
 +  local q = world().earthquake
 +  if f.value == "start" then if q:createEarthquake() == false then refuse("refused") end else q.disabled = f.value == "off" end
 +end
++
++-- Several changes in one stop of the game: all of them, or none.
++function change.batch(f)
++  local out = list()
++  for i, x in ipairs(f.list) do
++    if x.op == "batch" or x.op == "lua" or x.op == "speed" or not change[x.op] then refuse("unknown_op", x.op) end
++    local ok, r = xpcall(change[x.op], function(e) return type(e) == "table" and e or {code = "failed", detail = debug.traceback(tostring(e))} end, x)
++    if not ok then error({code = r.code, detail = r.detail, back = i > 1}, 0) end
++    out[#out + 1] = r or {}
++  end
++  return out
++end
++
++-- Powers of players: what the hospitals get in which they sit ------------------
++--
++-- The game keeps some of them by itself (its own cheats, which are saved with
++-- it), the others are given again whenever they are needed. What a hospital
++-- has is kept with it, so it can be taken back after any save.
++local FULL, POWERS = 1000000, {}
++local function flag(get, set)
++  return {
++    need = function(h, st, on) return on and not get(h) or not on and st.mine end,
++    act = function(h, st, on)
++      if on then st.mine = true set(h, true) elseif st.mine then st.mine = nil set(h, false) end
++    end}
++end
++local function cheat_flag(name) return flag(function(h) return cheat_on(h, name) end, function(h, on) set_cheat(h, name, on) end) end
++-- (Of the money, only what was added goes away again; what the hospital made meanwhile stays.)
++POWERS.money = {
++  need = function(h, st, on) return on and h.balance < FULL / 2 or not on and st.before ~= nil end,
++  act = function(h, st, on)
++    if on then
++      if not st.before then st.before, st.given = h.balance, 0 end
++      if h.balance < FULL / 2 then st.given, h.balance = st.given + FULL - h.balance, FULL end
++    elseif st.before then
++      h.balance = whole(math.min(h.balance, math.max(h.balance - st.given, st.before)))
++      st.before, st.given = nil, nil
++    end
++  end}
++POWERS.safe = {need = function(h, _, on) return on and h.balance < 0 end, act = function(h, _, on) if on and h.balance < 0 then h.balance = 0 end end}
++POWERS.reputation = {need = function(h, _, on) return on and h.reputation < 800 end,
++  act = function(h, _, on) if on and h.reputation < 1000 then set_hospital(h, "reputation", 1000) end end}
++POWERS.epidemics = flag(function(h) return h.epidemics_disabled end, function(h, on) set_hospital(h, "epidemics_disabled", on) end)
++POWERS.research = {need = function(h, _, on) return on and undiscovered(h) end, act = function(h, _, on) if on and undiscovered(h) then discover_all(h) end end}
++local tireless, solid, urgent = cheat_flag("no_rest_cheat"), cheat_flag("invulnerable_machines"), cheat_flag("queuejump")
++local function sad(h)
++  for _, s in ipairs(h.staff) do if s.attributes.happiness and s.attributes.happiness < 0.4 then return true end end
++end
++POWERS.staff = {need = function(h, st, on) return tireless.need(h, st, on) or on and sad(h) end,
++  act = function(h, st, on)
++    tireless.act(h, st, on)
++    if on then for _, s in ipairs(h.staff) do if s.attributes.happiness then s.attributes.happiness = 1 end end end
++  end}
++POWERS.machines = {need = function(h, st, on) return solid.need(h, st, on) or on and h.heating.heating_broke end,
++  act = function(h, st, on)
++    if on and not st.mine then
++      for _, m in ipairs(all_machines(nil, {hospital = index_of(h)})) do m:machineRepaired(m:getRoom(), false) end
++    end
++    solid.act(h, st, on)
++    if on then fix_boiler(h) end
++  end}
++local function ill(h)
++  for _, p in ipairs(h.patients) do
++    if not p.dead and not p.going_home and p.attributes and ((p.attributes.health or 1) < 0.25 or (p.attributes.happiness or 1) < 0.2) then return true end
++  end
++end
++POWERS.patients = {need = function(h, st, on) return urgent.need(h, st, on) or on and ill(h) end,
++  act = function(h, st, on)
++    urgent.act(h, st, on)
++    if on then
++      for _, p in ipairs(h.patients) do
++        if not p.dead and not p.going_home and p.attributes then
++          p.attributes.health, p.attributes.happiness = math.max(p.attributes.health or 0, 0.9), math.max(p.attributes.happiness or 0, 0.9)
++        end
++      end
++    end
++  end}
++local ORDER = {"money", "safe", "reputation", "staff", "patients", "machines", "epidemics", "research"}
++-- f.list = {{h = hospital, p = {names}}, ...}; who is not there has none.
++local function powers(f, act)
++  local wanted, todo = {}, list()
++  for _, x in ipairs(f.list or {}) do
++    wanted[x.h] = {}
++    for _, p in ipairs(x.p) do wanted[x.h][p] = true end
++  end
++  for i, h in ipairs(world().hospitals) do
++    if h.is_in_world ~= false then
++      local st = h.thadmin_powers or {}
++      for _, name in ipairs(ORDER) do
++        local on, own = wanted[i] and wanted[i][name] or false, st[name] or {}
++        if POWERS[name].need(h, own, on) then
++          todo[#todo + 1] = {hospital = i, power = name, on = on}
++          if act then
++            POWERS[name].act(h, own, on)
++            st[name] = next(own) and own or nil
++          end
++        end
++      end
++      if act then h.thadmin_powers = next(st) and st or nil end
++    end
++  end
++  return todo
++end
++function ask.powers(f) return powers(f, false) end
++function change.powers(f) return powers(f, true) end
 +
 +-- A line in the players' own windows: the adviser, or a fax that stays until
 +-- it is closed. (Everybody loads the save, so it is there for its hospital.)
@@ -2236,7 +2774,7 @@ index 0000000..a63c023
 +    end
 +    if not ok then log("admin " .. tostring(f.op) .. ": " .. tostring(result.code) .. " " .. tostring(result.detail or "")) end
 +    answer(id, ok and {result = result} or {error = result.code, detail = result.detail})
-+    return ok or result.code ~= "failed" and result.code ~= "lua"
++    return ok or result.code ~= "failed" and result.code ~= "lua" and not result.back and not f.values
 +  end
 +  function MultiplayerLobby:_onADMIN(m)
 +    local p = parts[m.id] or {}

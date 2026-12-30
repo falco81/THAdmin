@@ -178,8 +178,8 @@ func (r *rules) keepNames(all []Client) func(Client) string {
 	}
 }
 
-// nameOffence counts a forbidden name. It is one too many when over is true, and the player leaves.
-func (r *rules) nameOffence(ctx context.Context, c Client, name string) (over bool) {
+// nameOffence counts a forbidden name. It brings a warning, and one too many a disconnection.
+func (r *rules) nameOffence(ctx context.Context, c Client) {
 	g, now := r.current(), time.Now()
 	en, cs := "Your name looks like the team of this server.", "Tvoje jméno vypadá jako jméno správce serveru."
 	allowed := g.warnsBefore(teamNames)
@@ -188,15 +188,14 @@ func (r *rules) nameOffence(ctx context.Context, c Client, name string) (over bo
 	r.chatMu.Unlock()
 	if over {
 		r.punish(ctx, c, teamNames, en+" Choose another one.", cs+" Zvol si jiné.")
-		return true
+		return
 	}
 	of := fmt.Sprintf("%d/%d", count, allowed)
-	en, cs = en+" It was changed to "+name+".", cs+" Server ho změnil na "+name+"."
+	en, cs = en+" Join again with another one.", cs+" Připoj se znovu s jiným."
 	if count == allowed {
-		en, cs = en+" Next time the server disconnects you.", cs+" Příště tě server odpojí."
+		en, cs = en+" In a minute the server disconnects you.", cs+" Za minutu tě server odpojí."
 	}
 	r.tell(c.ID, en+" Warning "+of+".", cs+" Upozornění "+of+".")
-	r.note("rule_name", "%s → %s", cleanText(c.raw), name)
+	r.note("rule_name", "%s", c.Name)
 	r.srv.history.add("rule_warned", c, teamNames+" "+of)
-	return false
 }

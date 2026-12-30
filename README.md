@@ -7,8 +7,11 @@ Hospital. In English and Czech, for AlmaLinux 9.
   computed and drawn by your computer; the server only passes data on.
 * **Map** – the whole town with the original graphics, people, rooms and land. A click on a tile shows what is there
   and what you can do with it.
-* **Editing and cheats** – money, loan, value, reputation, staff, patients, machines, objects, land, diseases, date,
-  speed and all cheats of the game. The game stops for less than a second and every player gets the change.
+* **Editing and cheats** – hospitals (figures, policies, switches), staff, patients, rooms, machines, objects, land,
+  diseases, research, emergencies and disasters, goals of the level, date, speed and all cheats of the game. One thing,
+  a selection or all hospitals at once. The game stops for less than a second and every player gets the change.
+* **Roles and powers** – own roles with rights and powers in the game (unlimited money, tireless staff, machines that
+  never break and others), which can take over the rights of another role. Every player can have exceptions.
 * **Rooms** – several games at once, make or end them, choose the level, the number of hospitals and bots.
 * **Players** – who is here and who was, their visits and chat, notes, roles, kicks and bans.
 * **Messages** – by chat or fax, by hand or by themselves: welcomes, events, times, contests.
@@ -85,7 +88,7 @@ Version 1.0.0 has another release key and must be upgraded by hand once.
 ## Good to know
 
 * **Players have no accounts.** OpenTH knows them only by the name they type. Roles, notes, access and bans by name
-  therefore belong to a name, and anybody can type it. Give rights in the game (roles with commands) only when the
+  therefore belong to a name, and anybody can type it. Give roles with commands or powers only when the
   room has a password. Bans by address are safer.
 * **Changes of the game** need its referee, the copy of the game on the server. They work while it runs, also in a
   paused game, and stop the game for 0.2 to 1 second.

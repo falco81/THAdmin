@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -200,6 +201,7 @@ type Game struct {
 	clients   map[uint32]*Client
 	companies map[int]*Company
 	closed    map[int]int
+	noPowers  bool   // the server is older than this package
 	chosen    string // the room picked by an administrator
 	keys      map[string][]string
 
@@ -358,7 +360,7 @@ func (g *Game) take(st serverState, first bool) {
 	} else {
 		in.Room, in.Paused, in.Speed, in.Script, in.Seed = r.Name, r.Paused, r.Speed, r.Referee && r.State == "running", r.Seed
 	}
-	in.Styled, in.Powers = false, false
+	in.Styled, in.Powers = false, in.Script && !g.noPowers
 	if in.Room != before {
 		g.companies = map[int]*Company{}
 		in.Loads++
@@ -559,11 +561,20 @@ func (g *Game) snapshot() Snapshot {
 		o := *c
 		o.Open = g.isOpen != nil && g.isOpen(o.ID, fmt.Sprintf("%d/%d", g.info.Seed, o.Founded))
 		o.Powers = []string{}
+		if g.powers != nil {
+			o.Powers, o.helped = g.powers(o.ID, fmt.Sprintf("%d/%d", g.info.Seed, o.Founded))
+		}
 		s.Companies = append(s.Companies, o)
 	}
 	sort.Slice(s.Clients, func(i, j int) bool { return s.Clients[i].ID < s.Clients[j].ID })
 	sort.Slice(s.Companies, func(i, j int) bool { return s.Companies[i].ID < s.Companies[j].ID })
 	return s
+}
+
+func (g *Game) rooms() []RoomInfo {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return slices.Clone(g.state.Rooms)
 }
 
 func (g *Game) publish() { g.hub.markState() }

@@ -1,9 +1,6 @@
 package main
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestBadges(t *testing.T) {
 	b := &badges{Tags: standardBadges(), Old: []string{"§"}}
@@ -21,17 +18,5 @@ func TestBadges(t *testing.T) {
 		if validTag.MatchString(tag) {
 			t.Errorf("%q was accepted", tag)
 		}
-	}
-}
-
-func TestRenamesEnd(t *testing.T) {
-	r, n, now := renamed{}, 0, time.Now()
-	for i := range 100 {
-		if r.may(7, now.Add(time.Duration(i)*time.Second)) {
-			n++
-		}
-	}
-	if n != renamesAtMost || !r.may(7, now.Add(time.Hour)) {
-		t.Error(n)
 	}
 }

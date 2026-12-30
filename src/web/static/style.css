@@ -350,7 +350,6 @@ dialog.editor[open]{display:flex;flex-direction:column}
 .mf-m{font:9.950px/15px "Icons Mono","OpenTTD Mono",monospace}
 .mf-t{font:9px/12px "Icons Small","OpenTTD Small",sans-serif}
 .mf-n.lit,.mf-t.lit{text-shadow:1px 1px 0 #101010}
-.mf-icon{font-family:"OpenTTD Sans",sans-serif;line-height:1}
 .paper.window{background:#5090a0;border-color:#88b8c8;width:510px;min-height:0}
 .paper-title{font:11.500px/20px "OpenTTD Sans",sans-serif;text-align:center;border-bottom:1px solid #88b8c8}
 .paper.chat-paper{background:rgb(20 40 20/.86);color:#fff;min-height:0;width:100%;max-width:632px;padding:7px 10px;font:12px/18px "OpenTTD Sans",sans-serif;border:0;overflow-wrap:anywhere}
@@ -364,7 +363,6 @@ dialog.editor[open]{display:flex;flex-direction:column}
 .swatches{display:flex;flex-wrap:wrap;gap:4px}
 .swatches button{width:26px;height:26px;border:1px solid var(--soft);border-radius:4px;cursor:pointer;padding:0}
 .swatches button[aria-pressed=true]{outline:3px solid var(--act);outline-offset:1px}
-.tools .mf-icon{font-size:17px}
 .msg-split{grid-template-columns:minmax(0,1fr) 670px}
 .msg-split textarea{width:100%}
 .picker{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
@@ -584,3 +582,5 @@ main #panel-head .icon:hover{border-color:var(--rail-soft)}
 .build-auto{border-top:1px solid var(--line)}.build-auto .switch{flex:none}.build-auto label{gap:14px;flex-wrap:nowrap}
 @container page (max-width:596px){.build-row{flex-wrap:wrap}.build-row .grow{flex-basis:100%}.build-row .btn{width:100%}}
 .one-line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex-basis: 0; }
+
+.checks{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px 18px}.checks .row{justify-content:flex-start}.form2+.checks{margin-top:12px}

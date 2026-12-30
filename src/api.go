@@ -42,6 +42,7 @@ type server struct {
 	history   history
 	roles     roles
 	badges    badges
+	powers    powers
 	mods      mods
 	quit      func() // ends the service, systemd starts it again
 }
@@ -138,6 +139,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("GET /api/players/around", s.auth(s.getHistoryAround))
 	m.HandleFunc("GET /api/players/file", s.auth(s.getHistoryFile))
 	m.HandleFunc("POST /api/players", s.auth(s.postHistory))
+	m.HandleFunc("POST /api/players/powers", s.auth(s.postPowers))
 	m.HandleFunc("POST /api/players/role", s.auth(s.postRole))
 	m.HandleFunc("POST /api/players/tag", s.auth(s.postBadges))
 	m.HandleFunc("POST /api/roles", s.auth(s.postRoleDef))
