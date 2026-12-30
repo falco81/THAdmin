@@ -1,5 +1,9 @@
 # Changes
 
+## 1.0.2 (2026-12-30)
+
+* The sign-in page shows a hospital instead of the railway map of OpenTTDAdmin.
+
 ## 1.0.1 (2026-12-30)
 
 * THAdmin has its home at https://github.com/falco81/THAdmin and looks for updates there.

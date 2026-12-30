@@ -366,14 +366,73 @@ function loginPage() {
     h('label', {class: 'field'}, t('user_name'), h('input', {name: 'name', autocomplete: 'username', autocapitalize: 'none', required: true, autofocus: true, value: S.drafts.user || '', oninput: (e) => { S.drafts.user = e.target.value; }})),
     passwordField('password', 'password', {autocomplete: 'current-password', required: true}),
     h('button', {class: 'btn go'}, t('sign_in')));
-  return h('div', {class: 'login'}, h('div', {class: 'art', 'aria-hidden': 'true'}, railArt()), h('div', {class: 'side'}, langSwitch(), form));
+  return h('div', {class: 'login'}, h('div', {class: 'art', 'aria-hidden': 'true'}, hospitalArt()), h('div', {class: 'side'}, langSwitch(), form));
 }
 /** A track plan in the colours of the companies, like the overview map of the game. */
-function railArt() {
-  const s = svg('svg', {viewBox: '0 0 900 900', preserveAspectRatio: 'xMidYMid slice'});
-  const lines = [['M-20 210H250l130 130V620l140 140H920', 12], ['M-20 250H234l106 106V636l164 164H920', 12], ['M150-20V140l210 210H640l120-120V-20', 5], ['M-20 560H170l200-200H920', 8], ['M560 920V700l110-110H920', 11], ['M-20 760H110l90-90V470l250-250H920', 1], ['M700 920V480L520 300V-20', 2]];
-  for (const [d, c] of lines) s.append(svg('path', {d, fill: 'none', stroke: LIVERY[c], 'stroke-width': 9, 'stroke-linejoin': 'round'}));
-  for (const [x, y] of [[250, 210], [380, 480], [640, 350], [170, 560], [670, 590], [450, 220], [700, 700], [520, 760]]) s.append(svg('rect', {x: x - 13, y: y - 13, width: 26, height: 26, rx: 3, fill: '#eef5f0', stroke: '#103529', 'stroke-width': 5}));
+/** The picture beside the sign-in form: a hospital from above, drawn here and not taken from the game. */
+function hospitalArt() {
+  const s = svg('svg', {viewBox: '0 0 900 900', preserveAspectRatio: 'xMidYMid slice'}), things = [];
+  const at = (x, y, z = 0) => [450 + (x - y) * 30, 450 + (x + y) * 15 - z * 30];
+  const shade = (c, k) => '#' + [1, 3, 5].map((i) => Math.min(255, Math.round(parseInt(c.slice(i, i + 2), 16) * k)).toString(16).padStart(2, '0')).join('');
+  const poly = (fill, ...points) => svg('polygon', {points: points.map((p) => at(...p).join()).join(' '), fill, stroke: fill, 'stroke-width': 0.6, 'stroke-linejoin': 'round'});
+  const floor = (x, y, w, d, one, two) => { s.append(poly(one, [x, y], [x + w, y], [x + w, y + d], [x, y + d])); for (let i = 0; i < w; i++) for (let j = i % 2; j < d; j += 2) s.append(poly(two, [x + i, y + j], [x + i + 1, y + j], [x + i + 1, y + j + 1], [x + i, y + j + 1])); };
+  const box = (x, y, z, w, d, h, c) => { const X = x + w, Y = y + d, Z = z + h; return [poly(shade(c, 0.8), [x, Y, z], [X, Y, z], [X, Y, Z], [x, Y, Z]), poly(shade(c, 0.62), [X, y, z], [X, Y, z], [X, Y, Z], [X, y, Z]), poly(c, [x, y, Z], [X, y, Z], [X, Y, Z], [x, Y, Z])]; };
+  const put = (x, y, ...parts) => things.push([x + y, parts.flat(2)]);
+  const dot = (x, y, dx, dy, rx, ry, fill) => { const [a, b] = at(x, y); return svg('ellipse', {cx: a + dx, cy: b + dy, rx, ry, fill}); };
+  const line = (x, y, d, stroke, width) => { const [a, b] = at(x, y); return svg('path', {d, transform: `translate(${a} ${b})`, fill: 'none', stroke, 'stroke-width': width, 'stroke-linecap': 'round', 'stroke-linejoin': 'round'}); };
+  /* one person; a big head is the best known illness of the game's kind */
+  const person = (x, y, coat, legs, hair, head = 6.5) => {
+    const top = -33 - head;
+    put(x, y, dot(x, y, 0, 0, 11, 5, '#0003'), line(x, y, 'M-3-1V-14M4 0V-14', legs, 5), line(x, y, 'M0-17V-27', coat, 14), line(x, y, 'M-8-26l-2 11M8-26l3 10', shade(coat, 0.85), 4),
+      dot(x, y, 0, top, head, head * 1.08, '#f0c09a'), svg('path', {d: `M${-head} ${top}a${head} ${head * 1.08} 0 0 1 ${head * 2} 0q${-head} ${-head * 0.7} ${-head * 2} 0`, transform: `translate(${at(x, y)})`, fill: hair}),
+      dot(x, y, -head * 0.2, top + head * 0.2, 1.1, 1.4, '#222'), dot(x, y, head * 0.45, top + head * 0.2, 1.1, 1.4, '#222'));
+  };
+  const plant = (x, y) => put(x, y, dot(x, y, 0, 0, 10, 5, '#0003'), line(x, y, 'M0-3V-7', '#b5633a', 13), line(x, y, 'M0-12V-34M0-14q-10-4-13-14M0-14q10-4 13-13M0-18q-6-6-7-16M0-18q6-5 8-15', '#58b368', 4));
+  const bench = (x, y, n) => { for (let i = 0; i < n; i++) put(x + i + 0.5, y + 0.3, box(x + i + 0.05, y, 0, 0.9, 0.12, 0.95, '#d98a3d'), box(x + i + 0.05, y + 0.12, 0.3, 0.9, 0.5, 0.14, '#e8a04c')); };
+  const bed = (x, y, cover, ill) => put(x + 1, y + 0.7, box(x - 0.08, y, 0, 0.08, 1, 1, '#d5dfdc'), box(x, y, 0, 2.1, 1, 0.35, '#9fb4b0'), box(x, y, 0.35, 2.1, 1, 0.2, '#f4f7f5'), box(x + 0.1, y + 0.15, 0.55, 0.5, 0.7, 0.12, '#ffffff'),
+    ill ? dot(x + 0.4, y + 0.5, 0, -25, 7, 6.5, '#f0c09a') : [], box(x + 0.75, y, 0.55, 1.35, 1, ill ? 0.25 : 0.06, cover));
+  /* a room: checked floor, walls behind, low walls in front with a door */
+  const room = (x, y, w, d, wall, one, two, door) => {
+    floor(x, y, w, d, one, two);
+    for (let i = 0; i < w; i++) {
+      put(x + i + 0.4, y - 0.4, box(x + i, y - 0.14, 0, 1, 0.14, 1.25, wall), i % 2 ? poly('#bfe6ee', [x + i + 0.2, y, 0.5], [x + i + 0.8, y, 0.5], [x + i + 0.8, y, 1.02], [x + i + 0.2, y, 1.02]) : []);
+      if (i !== door) put(x + i + 0.5, y + d - 0.6, box(x + i, y + d, 0, 1, 0.14, 0.4, wall));
+    }
+    for (let j = 0; j < d; j++) { put(x - 0.4, y + j + 0.4, box(x - 0.14, y + j, 0, 0.14, 1, 1.25, wall)); put(x + w - 0.6, y + j + 0.5, box(x + w, y + j, 0, 0.14, 1, 0.4, wall)); }
+  };
+  floor(-24, -24, 48, 48, '#1d5142', '#194a3b');
+  /* the office of a doctor */
+  room(-7, -7, 6, 6, '#e8c98f', '#c9925a', '#bd8650', 3);
+  put(-4.5, -4, box(-5.6, -4.6, 0, 2.4, 1, 0.8, '#8a4f2c'), box(-5, -4.4, 0.8, 0.6, 0.3, 0.5, '#3b4a55'), box(-4, -4.3, 0.8, 0.5, 0.5, 0.04, '#ffffff'));
+  put(-2, -6.4, box(-2.6, -6.9, 0, 1.4, 0.6, 1.7, '#8a4f2c'), box(-2.5, -6.3, 1.15, 1.2, 0.04, 0.35, '#c7503f'), box(-2.5, -6.3, 0.5, 1.2, 0.04, 0.35, '#4f86b8'));
+  person(-4.6, -5.3, '#ffffff', '#46586a', '#5b3a22'); person(-3.4, -2.6, '#d9665a', '#3d5a80', '#d8a531', 14); plant(-6.4, -1.7);
+  /* the ward */
+  room(1, -7, 7, 6, '#9fd0dd', '#d8ece8', '#c3e0db', 2);
+  bed(1.6, -6.4, '#4f9fc4', true); bed(1.6, -4.6, '#4f9fc4'); bed(5.2, -6.4, '#4f9fc4', true); bed(5.2, -4.6, '#4f9fc4', true);
+  person(4.3, -3.7, '#7cc4e8', '#f4f7f5', '#c7502f'); plant(7.4, -1.6);
+  put(2, -2, box(1.5, -2.6, 0, 1.2, 0.8, 0.8, '#d5dfdc'), box(1.7, -2.4, 0.8, 0.3, 0.3, 0.3, '#c7503f'), box(2.2, -2.3, 0.8, 0.3, 0.3, 0.2, '#58b368'));
+  /* the pharmacy */
+  room(-7, 1, 6, 6, '#b7a3d6', '#e6dcf0', '#d6c8e6', 4);
+  for (let i = 0; i < 4; i++) put(-6.2 + i, 1.4, box(-6.8 + i, 1.05, 0, 0.95, 0.5, 1.8, '#f0ede4'), ['#c7503f', '#4f9fc4', '#e8ba34', '#58b368'].map((c, k) => box(-6.7 + i + k * 0.2, 1.55, 1.2, 0.14, 0.03, 0.3, c)), ['#e8ba34', '#58b368', '#c7503f', '#4f9fc4'].map((c, k) => box(-6.7 + i + k * 0.2, 1.55, 0.55, 0.14, 0.03, 0.3, c)));
+  put(-4.6, 4.4, box(-6.4, 3.9, 0, 3.4, 0.8, 0.9, '#7a62a8'), box(-5.8, 4.1, 0.9, 0.3, 0.3, 0.4, '#58b368'), box(-4.4, 4.1, 0.9, 0.3, 0.3, 0.3, '#e8ba34'));
+  person(-4.8, 3.2, '#ffffff', '#f4f7f5', '#e2c04b'); person(-4.3, 5.6, '#e8ba34', '#5b4a3a', '#888f94');
+  /* the operating theatre */
+  room(1, 1, 7, 6, '#8fcfa6', '#cfe8d4', '#bcdcc3', 3);
+  put(4.5, 4, box(4, 3.7, 0, 0.8, 0.5, 0.5, '#8b9a9a'), box(3.2, 3.4, 0.5, 2.4, 1.1, 0.25, '#dfe8e6'), dot(3.6, 3.95, 0, -29, 7, 6.5, '#f0c09a'), box(4, 3.4, 0.75, 1.6, 1.1, 0.25, '#3f9a68'));
+  person(4.4, 2.5, '#4fb384', '#3f9a68', '#3f9a68'); person(5.9, 5.2, '#4fb384', '#3f9a68', '#3f9a68');
+  put(1.8, 1.8, box(1.4, 1.3, 0, 1, 0.8, 1.3, '#c8d2d0'), box(1.5, 2.1, 0.7, 0.8, 0.03, 0.45, '#173b30'), line(1.9, 2.13, 'M-9-24l5 1 3-6 4 14 3-8 4 2', '#8ff0a8', 1.6));
+  plant(7.4, 1.6);
+  /* rooms cut by the edge of the picture */
+  room(10, -7, 6, 6, '#e6a58f', '#f2d9cc', '#e6c8b8', 2); bed(11, -5.6, '#d9665a', true); person(12, -2.8, '#ffffff', '#46586a', '#2f2f36');
+  room(-7, 9, 6, 6, '#e8c98f', '#d9e3c0', '#cbd7ae', 3); put(-4, 12, box(-5, 11.4, 0, 1.8, 1.2, 0.8, '#3f8f5a')); person(-5.4, 10.4, '#d9665a', '#3d5a80', '#5b3a22');
+  room(1, -15, 7, 6, '#b7a3d6', '#e6dcf0', '#d6c8e6', 2); room(-15, 1, 6, 6, '#9fd0dd', '#d8ece8', '#c3e0db', 2); room(-15, -7, 6, 6, '#8fcfa6', '#cfe8d4', '#bcdcc3', 2); room(-7, -15, 6, 6, '#e6a58f', '#f2d9cc', '#e6c8b8', 2);
+  room(10, 1, 6, 6, '#b7a3d6', '#e6dcf0', '#d6c8e6', 2); room(1, 9, 7, 6, '#9fd0dd', '#d8ece8', '#c3e0db', 2); bed(3, 10.6, '#4f9fc4', true); bed(11, 2.6, '#7a62a8');
+  bed(-5.6, -13, '#d9665a', true); bed(2, -13, '#7a62a8'); bed(5, -11.4, '#7a62a8', true); person(-2.6, -11, '#7cc4e8', '#f4f7f5', '#d8a531'); bed(-13, -5, '#58b368', true); person(-11, -2.6, '#ffffff', '#46586a', '#5b3a22'); bed(-13, 3, '#4f9fc4'); plant(-9.7, 1.8);
+  /* the corridors */
+  bench(1.6, -0.75, 2); bench(5, -0.75, 2); bench(-6, 7.3, 3); bench(3, 7.3, 2);
+  person(3, -0.1, '#e07b39', '#3d5a80', '#2f2f36'); person(-0.4, 0.1, '#ffffff', '#46586a', '#888f94'); person(-0.6, 3.8, '#6a8fd0', '#5b4a3a', '#d8a531', 12); person(8.9, 0.2, '#7cc4e8', '#f4f7f5', '#5b3a22'); person(-0.6, -4.4, '#58b368', '#3d5a80', '#c7502f');
+  person(-4.6, -0.5, '#c96bb0', '#46586a', '#5b3a22'); person(5.8, 7.8, '#e8ba34', '#3d5a80', '#2f2f36'); plant(-0.6, -0.8); plant(8.5, -1.4); plant(-1.6, 8.5); plant(8.9, 7.7);
+  things.sort((a, b) => a[0] - b[0]).forEach(([, parts]) => s.append(...parts));
   return s;
 }
 
