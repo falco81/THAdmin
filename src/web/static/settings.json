@@ -1,0 +1,162 @@
+{
+ "groups": {
+  "SERVER": [
+   "Server",
+   "Server"
+  ],
+  "ROOM": [
+   "Shown room",
+   "Zobrazená místnost"
+  ],
+  "SAVING": [
+   "Saving",
+   "Ukládání"
+  ]
+ },
+ "settings": [
+  {
+   "name": "server.motd",
+   "group": "SERVER",
+   "type": "string",
+   "en": "Welcome text",
+   "cs": "Uvítací text",
+   "helpEn": "Players see it when they connect.",
+   "helpCs": "Hráči ho vidí po připojení.",
+   "min": 0,
+   "max": 0,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.max_connections",
+   "group": "SERVER",
+   "type": "int",
+   "en": "Most connections",
+   "cs": "Nejvíc spojení",
+   "helpEn": "Of all players and bots together.",
+   "helpCs": "Všech hráčů a botů dohromady.",
+   "min": 1,
+   "max": 2000,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.max_per_address",
+   "group": "SERVER",
+   "type": "int",
+   "en": "Connections from one address",
+   "cs": "Spojení z jedné adresy",
+   "helpEn": "Raise it when many people play from one home.",
+   "helpCs": "Zvyš, když víc lidí hraje z jedné domácnosti.",
+   "min": 1,
+   "max": 500,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.max_bots",
+   "group": "SERVER",
+   "type": "int",
+   "en": "Most bots",
+   "cs": "Nejvíc botů",
+   "helpEn": "In all rooms together.",
+   "helpCs": "Ve všech místnostech dohromady.",
+   "min": 0,
+   "max": 200,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.bot_cpu_max",
+   "group": "SERVER",
+   "type": "int",
+   "en": "Processor limit for bots",
+   "cs": "Limit procesoru pro boty",
+   "helpEn": "No new bot when the processor would be busier (percent).",
+   "helpCs": "Nový bot nepřijde, když by byl procesor vytíženější (procenta).",
+   "min": 0,
+   "max": 1000,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.bot_mem_spare_mb",
+   "group": "SERVER",
+   "type": "int",
+   "en": "Memory kept free",
+   "cs": "Volná paměť",
+   "helpEn": "No new bot when less would stay free (MB).",
+   "helpCs": "Nový bot nepřijde, když by zbylo méně (MB).",
+   "min": 0,
+   "max": 100000,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "server.autosave",
+   "group": "SAVING",
+   "type": "int",
+   "en": "Autosave every (minutes)",
+   "cs": "Automatické uložení každých (minut)",
+   "helpEn": "Every running game is saved into a file of its own, the last one is kept. 0 switches it off.",
+   "helpCs": "Každá běžící hra se ukládá do svého souboru, zůstává poslední. 0 vypne.",
+   "min": 0,
+   "max": 1440,
+   "names": [],
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "room.speed",
+   "group": "ROOM",
+   "type": "enum",
+   "en": "Speed of the game",
+   "cs": "Rychlost hry",
+   "helpEn": "Changes it for all players.",
+   "helpCs": "Změní ji všem hráčům.",
+   "names": [
+    "Slowest",
+    "Slower",
+    "Normal",
+    "Max speed",
+    "And then some more"
+   ],
+   "min": 0,
+   "max": 0,
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  },
+  {
+   "name": "room.speed_control",
+   "group": "ROOM",
+   "type": "enum",
+   "en": "Who changes the speed",
+   "cs": "Kdo mění rychlost",
+   "helpEn": "any: everybody by a vote, owner: only the owner of the room.",
+   "helpCs": "any: všichni hlasováním, owner: jen zakladatel místnosti.",
+   "names": [
+    "any",
+    "owner"
+   ],
+   "min": 0,
+   "max": 0,
+   "scope": "server",
+   "newgame": false,
+   "locked": false
+  }
+ ]
+}

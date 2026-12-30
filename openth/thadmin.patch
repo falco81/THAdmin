@@ -1,0 +1,2296 @@
+diff --git a/mp_server/corsixth_mp/admin.py b/mp_server/corsixth_mp/admin.py
+new file mode 100644
+index 0000000..95cdbb8
+--- /dev/null
++++ b/mp_server/corsixth_mp/admin.py
+@@ -0,0 +1,780 @@
++"""Administration of the server (THAdmin) over a local socket.
++
++A Unix socket (CORSIXTH_MP_ADMIN_SOCKET, off when it is not set) takes one
++JSON object per line, {"id": n, "op": "...", ...}, and answers {"id": n,
++"ok": true, "result": ...} or {"id": n, "error": "code", "detail": "..."}.
++Everybody connected also gets the events {"event": "state" | "chat" | "log",
++"data": ...}. Who may open the socket's file has full control of the server.
++
++Changes of a running game are made in the referee's game (referee_admin.lua)
++while everybody is held; then all load the referee's game, as after a desync
++repair. So the players' games need no change for it.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import hashlib
++import json
++import logging
++import os
++import pathlib
++import re
++import secrets
++import time
++
++from . import pacing
++from .protocol import decode_value, encode
++from .room_store import RoomStore
++from .server import (DEFAULT_SETTINGS, DIFFICULTIES, BOT_LEVELS, GAME_OPTIONS, MAX_NAME, Checkpoint, Player,
++                     Recovery, Room, Server, _hash_password, derive_mode, option_fields)
++
++log = logging.getLogger("corsixth_mp.admin")
++SPECTATOR = 255
++TICKET_SECONDS = 60.0
++# The least and the most hospitals of each level (CorsixTH/Lua/mp_levels.lua).
++LEVEL_PLACES = [(2, 4)] * 7 + [(2, 6), (2, 8), (2, 8), (3, 3), (3, 5)]
++RUNTIME = ("motd", "max_connections", "max_per_address", "max_bots", "bot_cpu_max", "bot_mem_spare_mb")
++
++
++class Refused(Exception):
++    def __init__(self, code: str, detail: str = "") -> None:
++        super().__init__(code)
++        self.code, self.detail = code, detail
++
++
++class LogEvents(logging.Handler):
++    def __init__(self, server: "AdminServer") -> None:
++        super().__init__(logging.INFO)
++        self.server = server
++
++    def emit(self, record: logging.LogRecord) -> None:
++        text = record.getMessage()
++        if ": state of " not in text:  # (long dumps after a desync stay in the journal)
++            self.server.event("log", {"level": record.levelname, "text": text[:2000]})
++
++
++class AdminServer(Server):
++    def __init__(self, *args: object, **kwargs: object) -> None:
++        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
++        self.admins: set[asyncio.StreamWriter] = set()
++        self.asks: dict[str, list] = {}  # id -> [future, parts]
++        self.tickets: dict[str, dict] = {}
++        self.bans: list[dict] = []
++        self.locks: dict[str, asyncio.Lock] = {}
++        self.admin_server: asyncio.base_events.Server | None = None
++        folder = os.environ.get("CORSIXTH_MP_ADMIN_DIR", "").strip()
++        self.admin_dir = pathlib.Path(folder) if folder else None
++        self.autosave = 0.0
++        self.last_state = ""
++
++    # ------------------------------------------------------------- the socket
++
++    async def start_admin(self) -> None:
++        path = os.environ.get("CORSIXTH_MP_ADMIN_SOCKET", "").strip()
++        if not path or self.admin_dir is None:
++            return
++        (self.admin_dir / "saves").mkdir(parents=True, exist_ok=True)
++        try:
++            self.bans = json.loads((self.admin_dir / "bans.json").read_text())
++        except (OSError, ValueError):
++            pass
++        try:
++            saved = json.loads((self.admin_dir / "runtime.json").read_text())
++            for k in RUNTIME:
++                if k in saved:
++                    setattr(self, k, saved[k])
++            self.autosave = float(saved.get("autosave", 0))
++        except (OSError, ValueError):
++            pass
++        pathlib.Path(path).unlink(missing_ok=True)
++        old = os.umask(0o117)
++        try:
++            self.admin_server = await asyncio.start_unix_server(self._admin, path, limit=96 << 20)
++        finally:
++            os.umask(old)
++        logging.getLogger().addHandler(LogEvents(self))
++        loop = asyncio.get_running_loop()
++        self.tasks = [loop.create_task(self._watch()), loop.create_task(self._autosaves())]
++        log.info("administration on %s", path)
++
++    async def _admin(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
++        self.admins.add(writer)
++        self._write(writer, {"event": "state", "data": self.state()})
++        try:
++            while line := await reader.readline():
++                asyncio.get_running_loop().create_task(self._request(writer, line))
++        except (ConnectionError, ValueError):
++            pass
++        finally:
++            self.admins.discard(writer)
++            writer.close()
++
++    async def _request(self, writer: asyncio.StreamWriter, line: bytes) -> None:
++        nr = None
++        try:
++            f = json.loads(line)
++            nr = f.get("id")
++            handler = getattr(self, "op_" + str(f.get("op")), None)
++            if handler is None:
++                raise Refused("unknown_op", str(f.get("op")))
++            answer: dict = {"id": nr, "ok": True, "result": await handler(f)}
++        except Refused as exc:
++            answer = {"id": nr, "error": exc.code, "detail": exc.detail}
++        except (KeyError, TypeError, ValueError) as exc:
++            answer = {"id": nr, "error": "bad_request", "detail": str(exc)}
++        except Exception as exc:  # noqa: BLE001 (one request must not end the server)
++            log.exception("admin request failed")
++            answer = {"id": nr, "error": "failed", "detail": str(exc)}
++        self._write(writer, answer)
++        self._push()
++
++    @staticmethod
++    def _write(writer: asyncio.StreamWriter, data: dict) -> None:
++        try:
++            writer.write(json.dumps(data, ensure_ascii=False).encode() + b"\n")
++        except (ConnectionError, RuntimeError):
++            pass
++
++    def event(self, kind: str, data: object) -> None:
++        for w in list(self.admins):
++            self._write(w, {"event": kind, "data": data})
++
++    def _push(self) -> None:
++        state = self.state()
++        # (Steps and quiet times alone are no news.)
++        key = json.dumps([dict(r, step=0, clients=[dict(c, rtt=0, step=0) for c in r["clients"]])
++                          for r in state["rooms"]] + state["lobby"])
++        if key != self.last_state:
++            self.last_state = key
++            self.event("state", state)
++
++    async def _watch(self) -> None:
++        n = 0
++        while True:
++            await asyncio.sleep(1)
++            n += 1
++            now = time.monotonic()
++            self.tickets = {k: t for k, t in self.tickets.items() if t["until"] > now}
++            if self.admins:
++                self._push() if n % 5 else self.event("state", self.state())
++
++    async def _autosaves(self) -> None:
++        while True:
++            await asyncio.sleep(60 * self.autosave if self.autosave > 0 else 30)
++            for room in list(self.rooms.values()):
++                if self.autosave > 0 and room.state == "running" and room.humans() and not self.stopping:
++                    try:
++                        await self.op_save({"room": room.name, "file": "autosave " + room.name})
++                    except Refused as exc:
++                        log.warning("room %r: no autosave (%s)", room.name, exc.code)
++
++    # ----------------------------------------------------------- what there is
++
++    def _client(self, p: Player) -> dict:
++        room = p.room
++        return {"id": p.pid, "name": p.name, "ip": getattr(p, "address", ""), "bot": p.is_bot,
++                "standin": p.stand_in, "level": p.bot_level if p.is_bot else "", "peer": p.peer,
++                "hospital": self.hospital_of(room, p.peer) if room and room.state == "running" and p.peer else SPECTATOR,
++                "rtt": round(p.rtt), "step": p.last_step, "web": bool(getattr(p, "web", False)),
++                "ready": p.ready, "lang": p.lang, "assistant": p.assistant_of}
++
++    def state(self) -> dict:
++        rooms = []
++        for r in self.rooms.values():
++            rooms.append({
++                "name": r.name, "state": r.state, "level": r.level, "mode": r.current_mode(), "max": r.max_players,
++                "difficulty": r.difficulty, "locked": r.password_hash is not None, "speed": r.speed,
++                "max_speed": r.pace.max_speed if r.pace else "", "paused": bool(getattr(r, "admin_paused", False)),
++                "speed_control": r.speed_control, "build": r.build, "started": r.started_at, "repairs": r.recoveries,
++                "step": max([p.last_step for p in r.players.values()] + [r.verified_step]), "options": r.options,
++                "referee": r.referee is not None, "empty": not r.humans(), "seed": r.seed,
++                "owner": r.owner.name if r.owner in r.players.values() else "",
++                "seats": self._seat_states(r) if r.state == "running" else [],
++                "clients": [self._client(p) for _, p in sorted(r.players.items())],
++                "watchers": len(getattr(r, "watchers", ()))})
++        return {"rooms": rooms, "lobby": [self._client(p) for p in self.players.values()
++                                          if p.room is None and not p.is_referee and not getattr(p, "watcher", False)],
++                "settings": {k: getattr(self, k) for k in RUNTIME} | {"autosave": self.autosave},
++                "build": self.build_check.checksum if self.build_check else "",
++                "release": os.environ.get("CORSIXTH_MP_RELEASE", ""), "port": self.port,
++                "referee": self.referee_config is not None}
++
++    def hospital_of(self, room: Room, peer: int) -> int:
++        """The hospital (1-based) a place plays: one of its own for every
++        colour, in colour order, as the games work it out (MultiplayerLobby.layout)."""
++        f = room.start_fields
++        for part in str(f.get("seats", "")).split(","):
++            a, _, b = part.partition(":")
++            if a == str(peer) and b.isdigit():
++                return int(b)
++        colours = dict(p.split(":") for p in str(f.get("colours", "")).split(",") if ":" in p)
++        if room.mode == "shared" or not colours:
++            return 1 if room.mode == "shared" else peer
++        order = sorted({int(c) for c in colours.values()})
++        return order.index(int(colours[str(peer)])) + 1 if str(peer) in colours else SPECTATOR
++
++    async def op_state(self, f: dict) -> dict:
++        return self.state()
++
++    # -------------------------------------------------------------- the rooms
++
++    def _room(self, f: dict, running: bool = True) -> Room:
++        room = self.rooms.get(str(f.get("room", "")))
++        if room is None:
++            raise Refused("no_room")
++        if running and room.state != "running":
++            raise Refused("not_started")
++        return room
++
++    async def _checkpoint(self, room: Room, timeout: float = 30) -> tuple[int, list[str]]:
++        """The referee's game now; everybody plays on."""
++        if room.referee is None:
++            for _ in range(150):  # (it may be starting)
++                await asyncio.sleep(0.1)
++                if room.referee is not None or self.rooms.get(room.name) is not room:
++                    break
++        if room.referee is None:
++            raise Refused("no_referee")
++        end = time.monotonic() + timeout
++        while room.recovery is not None or room.checkpoint is not None:
++            await asyncio.sleep(0.05)
++            if time.monotonic() > end:
++                raise Refused("busy")
++        cp = room.checkpoint = Checkpoint()
++        room.referee.send(encode("SAVE", step=room.base_save[0] if room.base_save else 0, why="quorum"))
++        try:
++            await asyncio.wait_for(cp.done.wait(), timeout)
++        except asyncio.TimeoutError:
++            raise Refused("no_answer") from None
++        finally:
++            room.checkpoint = None
++        if cp.failed:
++            raise Refused("no_answer")
++        return cp.step, cp.parts
++
++    async def query(self, room: Room, req: dict, timeout: float = 20) -> object:
++        """Ask the referee's game (referee_admin.lua)."""
++        if room.referee is None:
++            raise Refused("no_referee")
++        nr = secrets.token_hex(6)
++        ask = self.asks[nr] = [asyncio.get_running_loop().create_future(), []]
++        try:
++            self._ask(room, nr, req)
++            return await asyncio.wait_for(ask[0], timeout)
++        except asyncio.TimeoutError:
++            raise Refused("no_answer") from None
++        finally:
++            self.asks.pop(nr, None)
++
++    @staticmethod
++    def _ask(room: Room, nr: str, req: dict) -> None:
++        assert room.referee is not None
++        text = json.dumps(req)
++        size = 30000
++        n = max(1, -(-len(text) // size))
++        for i in range(n):
++            room.referee.send(encode("ADMIN", id=nr, part=i + 1, parts=n, edit=1 if req.get("edit") else None,
++                                     d=text[i * size:(i + 1) * size]))
++
++    def _on_adminr(self, player: Player, f: dict[str, str]) -> None:
++        ask = self.asks.get(f.get("id", "")) if player.is_referee else None
++        if ask is None:
++            return
++        ask[1].append(f.get("d", ""))
++        if f.get("last") == "1" and not ask[0].done():
++            try:
++                answer = json.loads("".join(ask[1]))
++            except ValueError as exc:
++                ask[0].set_exception(Refused("bad_answer", str(exc)))
++                return
++            if "error" in answer:
++                ask[0].set_exception(Refused(answer["error"], str(answer.get("detail", ""))))
++            else:
++                ask[0].set_result(answer.get("result"))
++
++    async def op_query(self, f: dict) -> object:
++        return await self.query(self._room(f), {"op": f["what"], **f.get("args", {})})
++
++    async def op_edit(self, f: dict) -> object:
++        """Change the game: everybody holds, the referee makes the changes and
++        saves, everybody loads that."""
++        room = self._room(f)
++        async with self.locks.setdefault(room.name, asyncio.Lock()):
++            req = {"op": f["what"], "edit": True, **f.get("args", {})}
++            end = time.monotonic() + 30
++            while room.recovery is not None or room.checkpoint is not None:
++                await asyncio.sleep(0.05)
++                if time.monotonic() > end:
++                    raise Refused("busy")
++            if room.referee is None:
++                raise Refused("no_referee")
++            asked = asyncio.ensure_future(self.query(room, req, 40))
++            await asyncio.sleep(0)  # (the request goes before the SAVE)
++            if room.players:
++                self._start_recovery(room, max([p.last_step for p in room.players.values()] + [0]), rejoining=[])
++                rec = room.recovery
++                try:
++                    result = await asked
++                finally:
++                    while room.recovery is rec and rec is not None:
++                        await asyncio.sleep(0.02)
++                    room.recoveries = max(0, room.recoveries - 1)  # (no desync)
++                if room.desync_step is not None:
++                    raise Refused("no_answer")
++            else:
++                step, parts = await self._checkpoint(room)
++                result = await asked
++                room.base_save = (step, parts)
++                room.command_log = [c for c in room.command_log if int(re.search(r" step=(\d+)", c).group(1)) > step]
++                room.edited = True
++                if self.store is not None:
++                    self.store.write(self._room_data(room, step, parts))
++            return result
++
++    def _on_saved(self, player: Player, f: dict[str, str]) -> None:
++        room = player.room
++        before = room.base_save if room else None
++        super()._on_saved(player, f)
++        if room is not None and room.base_save is not before:
++            for w in getattr(room, "watchers", ()):
++                self._give_game(room, w, *room.base_save)
++            if getattr(room, "admin_paused", False):
++                self._hold(room)
++
++    def _hold(self, room: Room) -> None:
++        room.broadcast(encode("HOLD", step=0, why="rejoin"), referee=True)
++
++    async def op_pause(self, f: dict) -> None:
++        room = self._room(f)
++        on = bool(f["on"])
++        if on == bool(getattr(room, "admin_paused", False)):
++            return
++        room.admin_paused = on
++        while room.recovery is not None:
++            await asyncio.sleep(0.05)
++        if on:
++            self._hold(room)
++        elif room.players:
++            room.broadcast(encode("RESUME", step=0), referee=True)
++
++    async def op_speed(self, f: dict) -> object:
++        room = self._room(f)
++        if f["speed"] not in pacing.SPEED_NAMES:
++            raise Refused("bad_value")
++        if room.pace and pacing.speed_rank(f["speed"]) > pacing.speed_rank(room.pace.max_speed):
++            raise Refused("too_fast", room.pace.max_speed)
++        out = await self.op_edit({"room": room.name, "what": "speed", "args": {"speed": f["speed"]}})
++        room.speed = f["speed"]
++        return out
++
++    async def op_create(self, f: dict) -> str:
++        """A new game made by the server: every hospital waits for a player."""
++        if self.referee_config is None:
++            raise Refused("no_referee")
++        name = str(f.get("name", "")).strip()[:MAX_NAME]
++        if not name or name in self.rooms:
++            raise Refused("room_exists" if name else "bad_value")
++        level, n = int(f.get("level", 1)), int(f.get("hospitals", 2))
++        difficulty = f.get("difficulty", "full")
++        if not (1 <= level <= 12 and LEVEL_PLACES[level - 1][0] <= n <= LEVEL_PLACES[level - 1][1] and difficulty in DIFFICULTIES):
++            raise Refused("bad_value")
++        teams = f.get("teams") or [1] * n
++        options = {k: str(v) for k, v in (f.get("options") or {}).items()
++                   if k in GAME_OPTIONS and str(v) in GAME_OPTIONS[k] and str(v) != GAME_OPTIONS[k][0]}
++        password, salt = str(f.get("password", "")), secrets.token_bytes(16)
++        nobody = Player(pid=0, writer=None, closed=True)  # type: ignore[arg-type]
++        pace = pacing.Pacing(3, pacing.SPEED_NAMES[-1], 0.0)
++        seats = range(1, n + 1)
++        room = Room(name=name, salt=salt, password_hash=_hash_password(password, salt) if password else None,
++                    build="", max_players=n, mode=derive_mode([(i, int(teams[i - 1])) for i in seats]), level=level,
++                    difficulty=difficulty, speed_control=f.get("speed_control", "any"), owner=nobody, hospitals=n,
++                    state="running", restored=True, pace=pace, speed=f.get("speed", "Slower"), options=options)
++        room.seed = int(f.get("seed") or secrets.randbelow(2**31 - 2) + 1)
++        names = [str(x).replace(",", " ")[:MAX_NAME] for x in (f.get("names") or [])]
++        names += [f"Hospital {i}" for i in range(len(names) + 1, n + 1)]
++        room.left_names, room.left = dict(zip(seats, names)), {i: 0 for i in seats}
++        room.start_fields = dict(peers=",".join(map(str, seats)), seed=room.seed, level=level, difficulty=difficulty,
++                                 mode=room.mode, delay=pace.delay, max_speed=pace.max_speed, speed=room.speed,
++                                 speed_control=room.speed_control, names=",".join(names),
++                                 colours=",".join(f"{i}:{i}" for i in seats),
++                                 teams=",".join(f"{i}:{int(teams[i - 1])}" for i in seats),
++                                 **DEFAULT_SETTINGS, **option_fields(options))
++        room.started_at = time.time()
++        room.empty_since, room.edited = time.monotonic(), True
++        room.referee_token = secrets.token_hex(16)
++        self.rooms[name] = room
++        await self._spawn_referee(room)
++        for _ in range(300):
++            if room.referee is not None or name not in self.rooms:
++                break
++            await asyncio.sleep(0.1)
++        if room.referee is None:
++            self.rooms.pop(name, None)
++            self._stop_referee(room)
++            raise Refused("no_answer", "the game did not start")
++        room.build = room.referee.build
++        step, parts = await self._checkpoint(room, 60)
++        room.base_save = (step, parts)
++        if self.store is not None:
++            self.store.write(self._room_data(room, step, parts))
++        log.info("room %r created by the administrator (level %d, %d hospitals)", name, level, n)
++        return name
++
++    async def op_close(self, f: dict) -> None:
++        room = self._room(f, running=False)
++        room.broadcast(encode("CHAT", peer=0, name="server", text=f.get("text") or "The administrator closed this game"))
++        await asyncio.sleep(0.3)
++        for p in list(room.players.values()):
++            p.said_goodbye = True
++            self._disconnect(p)
++            self._stop_bot(p)
++        if self.rooms.get(room.name) is room:
++            self._stop_bots(room)
++            self._close_room(room)
++
++    async def op_room(self, f: dict) -> None:
++        """Change a room: password, max, speed_control, max_speed, options (in the lobby)."""
++        room = self._room(f, running=False)
++        if "password" in f:
++            room.salt = secrets.token_bytes(16)
++            room.password_hash = _hash_password(f["password"], room.salt) if f["password"] else None
++        if f.get("speed_control") in ("any", "owner"):
++            room.speed_control = room.start_fields["speed_control"] = f["speed_control"]
++        for k, v in (f.get("options") or {}).items():
++            if room.state != "lobby" or k not in GAME_OPTIONS or str(v) not in GAME_OPTIONS[k]:
++                raise Refused("bad_value")
++            room.options.pop(k, None)
++            if str(v) != GAME_OPTIONS[k][0]:
++                room.options[k] = str(v)
++        if room.state == "lobby":
++            self._send_lobby(room)
++
++    # ----------------------------------------------------------- saved games
++
++    def _file(self, name: str) -> pathlib.Path:
++        assert self.admin_dir is not None
++        if not re.fullmatch(r"[^/\\\0]{1,120}", name) or name.startswith("."):
++            raise Refused("bad_name")
++        return self.admin_dir / "saves" / (name + ".json")
++
++    async def op_save(self, f: dict) -> dict:
++        room = self._room(f)
++        path = self._file(f["file"])
++        step, parts = await self._checkpoint(room, 60)
++        data = self._room_data(room, step, parts)
++        try:
++            data["summary"] = await self.query(room, {"op": "summary"})
++        except Refused:
++            pass
++        part = path.with_name("." + path.name)
++        part.write_text(json.dumps(dict(data, format=1, saved_at=time.time())))
++        os.replace(part, path)
++        log.info("room %r: saved as %r at step %d", room.name, f["file"], step)
++        return {"file": f["file"], "step": step}
++
++    async def op_backup(self, f: dict) -> int:
++        """Every running game, as it is now, into admin/backup: files a start
++        of the server would restore them from."""
++        assert self.admin_dir is not None
++        folder = self.admin_dir / "backup"
++        folder.mkdir(exist_ok=True)
++        for old in folder.glob("*.json"):
++            old.unlink()
++        store, n = RoomStore(folder), 0
++        for room in [r for r in self.rooms.values() if r.state == "running"]:
++            step, parts = await self._checkpoint(room, 60)
++            store.write(self._room_data(room, step, parts))
++            n += 1
++        return n
++
++    async def op_access(self, f: dict) -> None:
++        """Who may take a hospital of a running game: keys made of names
++        (THAdmin's nameKey); an empty list: everybody."""
++        room = self._room(f)
++        room.access = {**getattr(room, "access", {}), int(f["hospital"]): [str(k) for k in f["keys"]]}
++
++    def _join_running(self, player: Player, room: Room, seat: str) -> None:
++        access = getattr(room, "access", {})
++        if seat.isdigit() and access:
++            keys = access.get(self.hospital_of(room, int(seat)))
++            key = hashlib.sha256(("openth:" + player.name.strip().lower()).encode()).hexdigest().upper()
++            if keys and key not in keys:
++                self._error(player, "seat_taken", "This hospital is locked by the administrator")
++                return
++        super()._join_running(player, room, seat)
++
++    async def op_load(self, f: dict) -> str:
++        """Load a saved game: into its running room (everybody goes on from
++        there) or as a room that waits for its players."""
++        data = json.loads(self._file(f["file"]).read_text())
++        if data.get("format") != 1:
++            raise Refused("bad_file")
++        data["name"] = str(f.get("name") or data["name"])[:MAX_NAME]
++        room = self.rooms.get(data["name"])
++        same = room is not None and room.state == "running" and room.referee is not None and \
++            all(str(room.start_fields.get(k)) == str(data["start_fields"].get(k)) for k in ("peers", "level", "seed", "mode"))
++        if room is not None and same:
++            while room.recovery is not None:
++                await asyncio.sleep(0.05)
++            room.base_save = (data["step"], data["parts"])
++            room.command_log = list(data["commands"])
++            room.command_log_bytes = sum(map(len, room.command_log))
++            for d in (room.fingerprints, room.agreed, room.referee_fps, room.last_report):
++                d.clear()
++            room.left_log.clear()
++            room.desync_step, room.verified_step = None, data["step"]
++            if not room.referee_token:
++                room.referee_token = secrets.token_hex(16)
++            for p in [*room.players.values(), room.referee]:
++                p.last_step = data["step"]
++                self._give_game(room, p, *room.base_save, resume=bool(room.players))
++            for w in getattr(room, "watchers", ()):
++                self._give_game(room, w, *room.base_save)
++            if getattr(room, "admin_paused", False):
++                self._hold(room)
++            room.edited = True
++            return room.name
++        if room is not None:
++            if not f.get("replace"):
++                raise Refused("room_exists")
++            await self.op_close({"room": room.name})
++        self._restore_room(data)
++        self.rooms[data["name"]].edited = True
++        return data["name"]
++
++    def _give_game(self, room: Room, target: Player, step: int, parts: list[str], resume: bool = True) -> None:
++        peers = room.players if room.players else room.left_names
++        target.send(encode("LOAD", step=step, parts=len(parts), peers=",".join(str(p) for p in sorted(peers)),
++                           **self._load_fields(room)))
++        for part in parts:
++            target.send(encode("SAVEDATA", d=part))
++        target.send(encode("LOADEND", step=step))
++        for line in room.command_log:
++            if int((re.search(r" step=(\d+)", line) or [0, 0])[1]) > step:
++                target.send(line)
++        for peer in sorted(room.players):
++            if peer in room.last_report:
++                target.send(room.last_report[peer])
++        target.send(encode("RESUME", step=step) if resume else encode("HOLD", step=step, why="empty"))
++
++    # ---------------------------------------------------------------- people
++
++    def _player(self, f: dict) -> Player:
++        p = self.players.get(int(f["client"]))
++        if p is None or p.is_referee:
++            raise Refused("no_client")
++        return p
++
++    async def op_kick(self, f: dict) -> None:
++        p = self._player(f)
++        text = str(f.get("text") or "The administrator removed you from the server")[:200]
++        log.info("player %d (%r) is removed by the administrator", p.pid, p.name)
++        p.send(encode("KICKED", text=text))
++        p.send(encode("ERROR", code="kicked", text=text))
++        await asyncio.sleep(0.2)
++        if p.is_bot:
++            self._stop_bot(p)
++            return
++        # Like a lost connection: a bot keeps the hospital and the game goes on. A
++        # goodbye of the last player would end the room for good.
++        p.said_goodbye = False
++        self._disconnect(p)
++        p.closed = True
++        p.writer.close()
++
++    async def op_ban(self, f: dict) -> None:
++        ban = {k: str(f[k]).strip() for k in ("ip", "name") if f.get(k)}
++        if not ban:
++            raise Refused("bad_value")
++        self.bans = [b for b in self.bans if {k: b.get(k) for k in ("ip", "name")} != {k: ban.get(k) for k in ("ip", "name")}]
++        self.bans.append(ban | {"reason": str(f.get("text") or ""), "time": time.time()})
++        self._store("bans.json", self.bans)
++        for p in list(self.players.values()):
++            if not p.is_bot and self._banned(getattr(p, "address", ""), p.name):
++                await self.op_kick({"client": p.pid, "text": f.get("text") or "You are banned from this server"})
++
++    async def op_unban(self, f: dict) -> None:
++        del self.bans[int(f["index"])]
++        self._store("bans.json", self.bans)
++
++    async def op_bans(self, f: dict) -> list:
++        return self.bans
++
++    def _store(self, name: str, data: object) -> None:
++        assert self.admin_dir is not None
++        part = self.admin_dir / ("." + name)
++        part.write_text(json.dumps(data))
++        os.replace(part, self.admin_dir / name)
++
++    def _banned(self, address: str, name: str) -> dict | None:
++        for b in self.bans:
++            if (not b.get("ip") or b["ip"] == address) and (not b.get("name") or b["name"].lower() == name.lower()):
++                return b
++        return None
++
++    async def op_say(self, f: dict) -> None:
++        """A line in the chat: to a room (or all), one hospital, or one player."""
++        text = str(f["text"]).strip()[:500]
++        line = encode("CHAT", peer=0, name=str(f.get("name") or "server")[:MAX_NAME], text=text)
++        if f.get("client"):
++            self._player(f).send(line)
++            return
++        for room in [self._room(f, False)] if f.get("room") else list(self.rooms.values()):
++            for p in [*room.players.values(), *getattr(room, "watchers", ())]:
++                if not f.get("hospital") or self.hospital_of(room, p.peer) == int(f["hospital"]):
++                    p.send(line)
++
++    async def op_bot(self, f: dict) -> None:
++        """A bot for a free place (of a waiting or a running game), or away with one."""
++        room = self._room(f, running=False)
++        level = f.get("level", "normal")
++        if level not in BOT_LEVELS:
++            raise Refused("bad_value")
++        if room.state == "lobby":
++            why = self._bots_fit(room, new_game=False)
++            if why or room.is_full():
++                raise Refused("busy", str(why or "full"))
++            token, name = secrets.token_hex(16), self._bot_name(room)
++            room.bots_pending[token] = [name, None, None, False, level, 0]
++            asyncio.get_running_loop().create_task(self._spawn_bot(room, token, name, False, level))
++            asyncio.get_running_loop().call_later(60, self._bot_timeout, room, token)
++            self._send_lobby(room)
++            return
++        peer = int(f["peer"])
++        if peer in room.players or peer not in self._start_peers(room):
++            raise Refused("seat_taken")
++        if not room.humans():
++            raise Refused("nobody_plays")
++        room.bot_seats.add(peer)
++        room.bot_levels.pop(peer, None)
++        if level != "normal":
++            room.bot_levels[peer] = level
++        self._set_bots_field(room)
++        if self._spawn_seat_bot(room, peer, self._bot_name(room), stand_in=False) is None:
++            room.bot_seats.discard(peer)
++            raise Refused("busy")
++
++    async def op_set(self, f: dict) -> None:
++        for k, v in f["values"].items():
++            if k == "autosave":
++                self.autosave = min(1440.0, max(0.0, float(v)))
++            elif k == "motd":
++                self.motd = str(v)[:300]
++            elif k in RUNTIME:
++                n = int(v)
++                if not 0 <= n <= 100000:
++                    raise Refused("bad_value")
++                setattr(self, k, n)
++            else:
++                raise Refused("bad_value", k)
++        self._store("runtime.json", {k: getattr(self, k) for k in RUNTIME} | {"autosave": self.autosave})
++
++    # ------------------------------------------------- the game in a browser
++
++    async def op_ticket(self, f: dict) -> str:
++        """A one-time pass for the game in the administrator's browser:
++        kind "watch" (a room) or "play" (a free or a bot's place of it)."""
++        room = self._room(f)
++        if f["kind"] == "play" and any(s["peer"] == int(f["peer"]) and s["state"] == "on" for s in self._seat_states(room)):
++            raise Refused("seat_taken")
++        token = secrets.token_hex(16)
++        self.tickets[token] = {"room": room.name, "kind": f["kind"], "peer": int(f.get("peer") or 0),
++                               "until": time.monotonic() + TICKET_SECONDS}
++        return token
++
++    def _hello(self, player: Player, line: str) -> bool:
++        peer = player.writer.get_extra_info("peername")
++        player.address = str(peer[0]) if peer else ""
++        ban = None if " role=" in line else self._banned(player.address, decode_value((re.search(r" name=(\S+)", line) or ["", ""])[1]))
++        if ban is not None:
++            self._error(player, "banned", ban.get("reason") or "You are banned from this server")
++            return False
++        m = re.search(r" role=spectator(?: |$)", line) and re.search(r" token=(\w+)", line)
++        if m:
++            ticket = self.tickets.pop(m.group(1), None)
++            room = self.rooms.get(ticket["room"]) if ticket and ticket["kind"] == "watch" else None
++            if room is None:
++                self._error(player, "bad_ticket", "This pass is not valid any more")
++                return False
++            player.name, player.watcher, player.web = "spectator", room, True
++            player.send(encode("WELCOME", proto=1, id=player.pid, server="THAdmin"))
++            asyncio.get_running_loop().create_task(self._start_watching(player, room))
++            return True
++        return super()._hello(player, line)
++
++    async def _start_watching(self, player: Player, room: Room) -> None:
++        try:
++            step, parts = await self._checkpoint(room)
++        except Refused as exc:
++            self._error(player, exc.code, "The game cannot be shown now")
++            return
++        player.send(encode("START", peer=0, **dict(room.start_fields, resume=1, speed=room.speed)))
++        self._give_game(room, player, step, parts, resume=bool(room.players))
++        room.watchers = [*getattr(room, "watchers", ()), player]
++
++    def _on_ticket(self, player: Player, f: dict[str, str]) -> None:
++        ticket = self.tickets.pop(f.get("token", ""), None)
++        room = self.rooms.get(ticket["room"]) if ticket and ticket["kind"] == "play" else None
++        if room is None or player.room is not None or room.referee is None:
++            self._error(player, "bad_ticket", "This pass is not valid any more")
++            return
++        there = room.players.get(ticket["peer"])
++        if there is not None and not there.is_bot or player.build != room.build:
++            self._error(player, "seat_taken", "Somebody plays that hospital")
++            return
++        player.web = True
++        self._take_seat(player, room, ticket["peer"])
++
++    def _dispatch(self, player: Player, line: str) -> None:
++        if getattr(player, "watcher", None) is not None:
++            if line.startswith("PONG"):
++                super()._dispatch(player, line)
++            return  # (who watches has no say)
++        super()._dispatch(player, line)
++
++    def _disconnect(self, player: Player) -> None:
++        room = getattr(player, "watcher", None)
++        if room is not None and not player.gone:
++            room.watchers = [w for w in getattr(room, "watchers", ()) if w is not player]
++        elif not player.gone and player.name and not player.is_referee and not player.is_bot:
++            self.event("chat", {"kind": "leave", "room": player.room.name if player.room else "", "client": player.pid,
++                                "name": player.name})
++        super()._disconnect(player)
++
++    def _on_chat(self, player: Player, f: dict[str, str]) -> None:
++        super()._on_chat(player, f)
++        if player.room is not None and f.get("text") and not player.is_referee:
++            self.event("chat", {"kind": "private" if f.get("to") and f.get("team") != "1" else "team" if f.get("team") == "1" else "chat",
++                                "room": player.room.name, "client": player.pid, "name": player.name, "bot": player.is_bot,
++                                "hospital": self.hospital_of(player.room, player.peer), "text": f["text"][:500], "to": f.get("to", "")})
++
++    def _close_room(self, room: Room) -> None:
++        for w in list(getattr(room, "watchers", ())):
++            w.send(encode("ERROR", code="closed", text="The game has ended"))
++            w.closed = True
++            w.writer.close()
++        super()._close_room(room)
++
++    async def close(self) -> None:
++        if self.admin_server is not None:
++            for t in self.tasks:
++                t.cancel()
++            self.admin_server.close()
++            for w in list(self.admins):
++                w.close()
++        await super().close()
++
++
++# What a room says to its referee, those who watch hear too.
++_broadcast = Room.broadcast
++
++
++def _broadcast_too(self: Room, line: str, exclude: Player | None = None, referee: bool = False) -> None:
++    _broadcast(self, line, exclude, referee)
++    if referee or line.startswith(("CHAT", "SHOW", "PLAYERS")):
++        for w in getattr(self, "watchers", ()):
++            w.send(line)
++
++
++Room.broadcast = _broadcast_too  # type: ignore[method-assign]
+diff --git a/mp_server/corsixth_mp/room_store.py b/mp_server/corsixth_mp/room_store.py
+new file mode 100644
+index 0000000..aca9621
+--- /dev/null
++++ b/mp_server/corsixth_mp/room_store.py
+@@ -0,0 +1,97 @@
++"""Running games on disk, so that a restart of the server does not end them.
++
++When the server is stopped (SIGTERM), each running game's referee sends its
++game once more (the save of a desync repair, protocol SAVE/SAVEDATA/SAVED);
++it is written here with the commands after it and everything the room needs.
++At the next start each room is there again with nobody in it, held by a new
++referee that loaded the save, and the players take their places back under
++their names (Server._join_running), as after a lost connection.
++
++Configuration:
++  CORSIXTH_MP_ROOMS_DIR     the folder (off when it is not set)
++  CORSIXTH_MP_SAVE_TIMEOUT  seconds to wait for the games at a stop (60)
++  CORSIXTH_MP_RESTORE_WAIT  seconds a restored room waits for its players
++                            (default 7 days; 0: for ever)
++  CORSIXTH_MP_ROOMS_KEEP    days the files of ended rooms are kept in
++                            <folder>/ended (30)
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import logging
++import os
++import pathlib
++import re
++import time
++
++log = logging.getLogger("corsixth_mp.room_store")
++
++FORMAT = 1
++
++
++class RoomStore:
++    def __init__(self, folder: str | os.PathLike[str], keep_days: float = 30) -> None:
++        self.folder = pathlib.Path(folder)
++        self.ended = self.folder / "ended"
++        self.ended.mkdir(parents=True, exist_ok=True)
++        self._prune(keep_days)
++
++    @classmethod
++    def from_env(cls) -> "RoomStore | None":
++        folder = os.environ.get("CORSIXTH_MP_ROOMS_DIR", "").strip()
++        if not folder:
++            return None
++        return cls(folder, float(os.environ.get("CORSIXTH_MP_ROOMS_KEEP", "30")))
++
++    def _prune(self, keep_days: float) -> None:
++        limit = time.time() - keep_days * 86400
++        for path in self.ended.glob("*.json"):
++            if path.stat().st_mtime < limit:
++                path.unlink()
++
++    def path(self, room: str) -> pathlib.Path:
++        # (Room names are free text: a readable part, and a hash that keeps
++        # two names apart.)
++        safe = re.sub(r"[^A-Za-z0-9_-]", "_", room)[:40] or "room"
++        return self.folder / f"{safe}-{hashlib.sha256(room.encode('utf-8')).hexdigest()[:10]}.json"
++
++    def write(self, data: dict) -> pathlib.Path:
++        """Write a room's file: complete on the disk before it replaces the
++        one before (the machine may be going down)."""
++        path = self.path(data["name"])
++        part = path.with_suffix(".part")
++        with open(part, "w", encoding="utf-8") as f:
++            json.dump(dict(data, format=FORMAT, saved_at=time.time()), f)
++            f.flush()
++            os.fsync(f.fileno())
++        os.chmod(part, 0o600)
++        os.replace(part, path)
++        fd = os.open(self.folder, os.O_RDONLY)
++        try:
++            os.fsync(fd)
++        finally:
++            os.close(fd)
++        return path
++
++    def read_all(self) -> list[dict]:
++        out = []
++        for path in sorted(self.folder.glob("*.json")):
++            try:
++                data = json.loads(path.read_text(encoding="utf-8"))
++                if data.get("format") != FORMAT:
++                    raise ValueError(f"format {data.get('format')!r}")
++                out.append(data)
++            except (OSError, ValueError) as exc:
++                log.error("cannot read the saved room %s (left there): %s", path, exc)
++        return out
++
++    def archive(self, room: str) -> None:
++        """The room has ended: its file goes to ended/ (put it back and
++        restart the server to play on from that save)."""
++        path = self.path(room)
++        if path.exists():
++            target = self.ended / f"{time.strftime('%Y%m%d-%H%M%S')}-{path.name}"
++            os.replace(path, target)
++            os.utime(target)
+diff --git a/mp_server/corsixth_mp/server.py b/mp_server/corsixth_mp/server.py
+index 365426e..73ddd0f 100644
+--- a/mp_server/corsixth_mp/server.py
++++ b/mp_server/corsixth_mp/server.py
+@@ -38,6 +38,7 @@ from . import machine, pacing, stats
+ from .advisor import Advisor
+ from .builds import BuildCheck, DataCheck
+ from .packs import ServedPack
++from .room_store import RoomStore
+ from .referee import RefereeConfig, bots_workdir, start_bot, start_bot_host, start_referee
+ from .protocol import (MAX_LINE_BYTES, PROTOCOL_VERSION, ProtocolError, command_peer, command_step,
+                        decode, encode, is_game_line, parse_step_report)
+@@ -191,6 +192,12 @@ GAME_OPTIONS = {"auctions": ("1", "2", "0"), "tricks": ("1", "0", "2"), "sharing
+ ALWAYS_SENT = ("patients", "staff")
+ 
+ 
++# A stop of the server saves the running games (room_store.py): how long it
++# waits for them, and how long a restored room waits for its players.
++SAVE_TIMEOUT = float(os.environ.get("CORSIXTH_MP_SAVE_TIMEOUT", "60"))
++RESTORE_WAIT = float(os.environ.get("CORSIXTH_MP_RESTORE_WAIT", str(7 * 86400)))
++
++
+ def option_fields(options: dict[str, str]) -> dict[str, str]:
+     """A room's game options for LOBBY and START: those not as by default,
+     and those of ALWAYS_SENT in any case."""
+@@ -383,6 +390,15 @@ class Recovery:
+     referee_only: bool = False     # every player agrees: only the referee loads a player's game
+ 
+ 
++@dataclass
++class Checkpoint:
++    """The referee's save while the server stops (Server.save_rooms)."""
++    parts: list[str] = field(default_factory=list)
++    step: int = 0
++    failed: bool = False
++    done: asyncio.Event = field(default_factory=asyncio.Event)
++
++
+ @dataclass
+ class BotHost:
+     """One game for the bots of a room that has not started yet
+@@ -477,6 +493,10 @@ class Room:
+     last_report: dict[int, str] = field(default_factory=dict)
+     recovery: "Recovery | None" = None  # desync repair in progress
+     recoveries: int = 0
++    # The save for the disk while the server stops; restored: this room comes
++    # from the disk and nobody has taken a place in it yet.
++    checkpoint: "Checkpoint | None" = None
++    restored: bool = False
+     quorum_repaired: dict[int, int] = field(default_factory=dict)  # place -> step it was repaired alone
+     # Bots started but not joined yet: token -> [name, process or None, the
+     # running game's place it takes (None: a new place in the lobby),
+@@ -654,7 +674,11 @@ class Server:
+                  data_check: DataCheck | None = None, advisor: Advisor | None = None,
+                  packs_dir: str | None = None, shared_bots: bool = True,
+                  bot_cpu_max: int = BOT_CPU_MAX, bot_mem_spare_mb: int = BOT_MEM_SPARE_MB,
+-                 capacity: Callable[[], dict] | None = None) -> None:
++                 capacity: Callable[[], dict] | None = None,
++                 store: RoomStore | None = None) -> None:
++        # Where running games are kept over a restart (None: they end).
++        self.store = store
++        self.stopping = False
+         self.referee_config = referee
+         # The bots of a room added before its game starts play in one game
+         # (BotHost: one copy of the game for all of them, not one each), if
+@@ -714,6 +738,142 @@ class Server:
+         if self._server:
+             await asyncio.wait_for(self._server.wait_closed(), 5)
+ 
++    # ------------------------------------------------ games over a restart
++
++    async def save_rooms(self, timeout: float = SAVE_TIMEOUT) -> int:
++        """The server stops: every running game to the disk. Returns how many
++        were saved; a game that could not be is named in the log."""
++        self.stopping = True  # (from here on nobody comes in, no room is given up)
++        if self.store is None:
++            return 0
++        running = [r for r in self.rooms.values() if r.state == "running"]
++        for room in running:
++            room.broadcast(encode("CHAT", peer=0, name="server",
++                                  text="The server is restarting; the game is being saved"))
++        results = await asyncio.gather(*(self._save_room(r, timeout) for r in running),
++                                       return_exceptions=True)
++        saved = 0
++        for room, result in zip(running, results):
++            if isinstance(result, BaseException):
++                log.error("room %r: could not be saved", room.name, exc_info=result)
++            saved += result is True
++            text = f"Game saved. Join room {room.name} again under your name in a minute" \
++                if result is True else "The game could not be saved on the server"
++            room.broadcast(encode("CHAT", peer=0, name="server", text=text))
++        log.info("saved %d of %d running games", saved, len(running))
++        return saved
++
++    async def _save_room(self, room: Room, timeout: float) -> bool:
++        assert self.store is not None
++        if room.restored and room.base_save is not None and not getattr(room, "edited", False):
++            log.info("room %r: nobody played since the last save, which stays", room.name)
++            return True
++        end = time.monotonic() + timeout
++        # (A referee that is still starting, or a repair under way: first those.)
++        while time.monotonic() < end and room.referee_token and \
++                (room.referee is None or room.recovery is not None):
++            await asyncio.sleep(0.05)
++        step, parts = None, None
++        if room.referee is not None and room.recovery is None:
++            cp = room.checkpoint = Checkpoint()
++            # (why=quorum: it saves where it is, and goes on.)
++            room.referee.send(encode("SAVE", step=0, why="quorum"))
++            try:
++                await asyncio.wait_for(cp.done.wait(), max(1.0, end - time.monotonic()))
++                if not cp.failed:
++                    step, parts = cp.step, cp.parts
++            except asyncio.TimeoutError:
++                log.error("room %r: the referee did not send its game in time", room.name)
++            room.checkpoint = None
++        if parts is None and room.base_save is not None and room.referee_token:
++            # The last save everybody loaded and every command since: the
++            # referee gets to the same place by itself.
++            step, parts = room.base_save
++            log.warning("room %r: saved from the shared save at step %d and the commands after it",
++                        room.name, step)
++        if parts is None or step is None:
++            log.error("room %r: NOT saved (no referee's game)", room.name)
++            return False
++        path = self.store.write(self._room_data(room, step, parts))
++        room.started_at = None  # (its line in the daily report comes when it really ends)
++        log.info("room %r: saved at step %d into %s", room.name, step, path)
++        return True
++
++    @staticmethod
++    def _room_data(room: Room, step: int, parts: list[str]) -> dict:
++        assert room.pace is not None
++        names = dict(room.left_names)
++        names.update({peer: p.name for peer, p in room.players.items()})
++        return {
++            "name": room.name, "salt": room.salt.hex(),
++            "password_hash": room.password_hash.hex() if room.password_hash else None,
++            "build": room.build, "max_players": room.max_players, "mode": room.mode,
++            "level": room.level, "difficulty": room.difficulty, "speed_control": room.speed_control,
++            "preset": room.preset, "spread_teams": room.spread_teams, "hospitals": room.hospitals,
++            "seed": room.seed, "speed": room.speed,
++            "pace": [room.pace.delay, room.pace.max_speed, room.pace.one_way_ms],
++            "names": {str(k): v for k, v in names.items()},
++            "start_fields": room.start_fields,
++            "continue_step": room.continue_step, "continue_date": room.continue_date,
++            "seat_names": room.seat_names, "seat_colours": room.seat_colours,
++            "seat_teams": room.seat_teams,
++            "bot_seats": sorted(room.bot_seats),
++            "bot_levels": {str(k): v for k, v in room.bot_levels.items()},
++            "options": room.options, "started_at": room.started_at, "recoveries": room.recoveries,
++            "humans_seen": room.humans_seen, "bots_seen": room.bots_seen,
++            "step": step, "parts": parts,
++            "commands": [c for c in room.command_log if (command_step(c) or 0) > step],
++        }
++
++    def restore_rooms(self) -> int:
++        """After a start: the rooms of the last stop, each with a referee that
++        loads its save and holds it until somebody takes a place."""
++        if self.store is None:
++            return 0
++        count = 0
++        for data in self.store.read_all():
++            if self.referee_config is None:
++                log.error("room %r: not restored: this server has no referee", data.get("name"))
++                continue
++            try:
++                self._restore_room(data)
++                count += 1
++            except (KeyError, TypeError, ValueError):
++                log.exception("room %r: cannot be restored (its file stays)", data.get("name"))
++        return count
++
++    def _restore_room(self, data: dict) -> None:
++        # (The owner of an empty room: nobody. Who comes first owns it, _take_seat.)
++        nobody = Player(pid=0, writer=None, closed=True)  # type: ignore[arg-type]
++        delay, max_speed, one_way = data["pace"]
++        names = {int(k): v for k, v in data["names"].items()}
++        room = Room(name=data["name"], salt=bytes.fromhex(data["salt"]),
++                    password_hash=bytes.fromhex(data["password_hash"]) if data["password_hash"] else None,
++                    owner=nobody, state="running", restored=True,
++                    pace=pacing.Pacing(delay, max_speed, one_way),
++                    left_names=names, left={peer: data["step"] for peer in names},
++                    bot_seats=set(data["bot_seats"]),
++                    bot_levels={int(k): v for k, v in data["bot_levels"].items()},
++                    base_save=(data["step"], data["parts"]), command_log=list(data["commands"]),
++                    command_log_bytes=sum(len(c) for c in data["commands"]),
++                    verified_step=data["step"],
++                    **{k: data[k] for k in (
++                        "build", "max_players", "mode", "level", "difficulty", "speed_control",
++                        "preset", "spread_teams", "hospitals", "seed", "speed", "start_fields",
++                        "continue_step", "continue_date", "seat_names", "seat_colours", "seat_teams",
++                        "options", "started_at", "recoveries", "humans_seen", "bots_seen")})
++        room.empty_since = time.monotonic()
++        room.ended_at = data["saved_at"]
++        room.referee_token = secrets.token_hex(16)
++        self.rooms[room.name] = room
++        loop = asyncio.get_running_loop()
++        loop.create_task(self._spawn_referee(room))
++        if RESTORE_WAIT > 0:
++            loop.call_later(RESTORE_WAIT, self._empty_timeout, room, room.empty_since)
++        log.info("room %r: restored at step %d (%d bytes, %d commands after it); it waits for %s",
++                 room.name, data["step"], sum(len(p) for p in data["parts"]), len(data["commands"]),
++                 ", ".join(n for p, n in sorted(names.items()) if p not in room.bot_seats))
++
+     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+         peername = writer.get_extra_info("peername")
+         address = str(peername[0]) if peername else "?"
+@@ -789,6 +949,10 @@ class Server:
+         except (asyncio.TimeoutError, ConnectionError, ValueError):
+             await self._close_writer(writer)
+             return
++        if self.stopping and not first.startswith(b"HEALTH"):
++            writer.write(encode("ERROR", code="busy", text="The server is restarting").encode() + b"\n")
++            await self._close_writer(writer)
++            return
+         if first.strip() == b"HEALTH":
+             # Health check (container HEALTHCHECK, the website); answered quietly.
+             writer.write(self._health_line().encode() + b"\n")
+@@ -986,6 +1150,10 @@ class Server:
+             return False
+         player.name, player.build, player.is_referee = "referee", f.get("build", ""), True
+         self._check_own_build("referee", player.build)
++        if room.restored and player.build != room.build:
++            # (The server was updated between: the game goes on in the new build.)
++            log.warning("room %r: saved by build %s, goes on in %s", room.name, room.build, player.build)
++            room.build = player.build
+         if player.build != room.build:
+             log.warning("room %r: referee build %s differs from the room's %s; no referee",
+                         room.name, player.build, room.build)
+@@ -994,20 +1162,26 @@ class Server:
+         player.room, player.peer = room, 0
+         room.referee = player
+         player.send(encode("WELCOME", proto=PROTOCOL_VERSION, id=player.pid, server=SERVER_VERSION))
+-        player.send(encode("START", peer=0, **room.start_fields))
++        # (A restored game: no level to load, it comes with the save.)
++        player.send(encode("START", peer=0, **dict(room.start_fields, resume=1) if room.restored and room.base_save
++                           else room.start_fields))
+         # Catch up: the game started before the referee was there. If
+         # everybody loaded a shared save since, the referee loads it too.
+         if room.base_save is not None and room.recovery is None:
+             step, parts = room.base_save
+             player.send(encode("LOAD", step=step, parts=len(parts),
+-                               peers=",".join(str(p) for p in sorted(room.players)),
++                               peers=",".join(str(p) for p in sorted(
++                                   room.left_names if room.restored else room.players)),
+                                **self._load_fields(room)))
+             for part in parts:
+                 player.send(encode("SAVEDATA", d=part))
+             player.send(encode("LOADEND", step=step))
+         for line in room.command_log:
+             player.send(line)
+-        if room.base_save is not None and room.recovery is None:
++        if room.restored:
++            # (Held as it is, until somebody takes a place: _start_recovery.)
++            player.send(encode("HOLD", step=room.base_save[0] if room.base_save else 0, why="empty"))
++        elif room.base_save is not None and room.recovery is None:
+             player.send(encode("RESUME", step=room.base_save[0]))
+         for peer in sorted(room.players):
+             if peer in room.last_report:
+@@ -1351,6 +1525,7 @@ class Server:
+         room.players[peer] = player
+         if not player.is_bot:
+             room.empty_since = room.ended_at = None
++            room.restored = False
+             if player.name not in room.humans_seen:
+                 room.humans_seen.append(player.name)
+             if nobody or room.owner not in room.players.values():
+@@ -1488,6 +1663,15 @@ class Server:
+             if token is not None:
+                 room.reviving.add(token)
+ 
++    def _restored_referee_lost(self, room: Room) -> None:
++        """A restored room's referee ended before anybody came (it cannot
++        load the save?): the room goes, its file stays for another start."""
++        if self.rooms.get(room.name) is room:
++            log.error("room %r: its referee cannot run the saved game (see referee.log); "
++                      "the file stays", room.name)
++            self.rooms.pop(room.name, None)
++            self._stop_referee(room)
++
+     def _maybe_start_rejoins(self, room: Room) -> None:
+         """Give the places taken (rejoin_queue) the referee's game: with a
+         repair that has not asked for its save yet, else in a repair of their
+@@ -1528,6 +1712,8 @@ class Server:
+ 
+     def _close_room(self, room: Room) -> None:
+         self.rooms.pop(room.name, None)
++        if self.store is not None and not self.stopping and room.state == "running":
++            self.store.archive(room.name)
+         self._stop_referee(room)
+         host, room.bot_host = room.bot_host, None
+         if host is not None and host.proc is not None and not host.ended():
+@@ -2630,13 +2816,19 @@ class Server:
+             steps = [rec.held[p] for p in targets if rec.held[p] is not None]
+             # Nobody but a rejoining player: the referee saves where it is.
+             # (A quorum repair: the referee carries on, nobody else loads.)
+-            fields: dict[str, object] = {"step": min(steps) if steps else 0}
++            # (Never before the save it starts from itself: a restored game's
++            # referee may still be loading it.)
++            fields: dict[str, object] = {"step": min(steps) if steps else
++                                         room.base_save[0] if room.base_save else 0}
+             if rec.only is not None:
+                 fields["why"] = "quorum"
+             room.referee.send(encode("SAVE", **fields))
+ 
+     def _on_savedata(self, player: Player, f: dict[str, str]) -> None:
+         room = player.room
++        if room is not None and room.checkpoint is not None and player is room.referee:
++            room.checkpoint.parts.append(f.get("d", ""))
++            return
+         rec = room.recovery if room else None
+         if rec is None or not rec.asked or player is not rec.saver:
+             return
+@@ -2650,6 +2842,12 @@ class Server:
+ 
+     def _on_saved(self, player: Player, f: dict[str, str]) -> None:
+         room = player.room
++        if room is not None and room.checkpoint is not None and player is room.referee:
++            cp = room.checkpoint
++            cp.step = int(f.get("step", "0") or 0)
++            cp.failed = not cp.parts or int(f.get("parts", "-1") or -1) != len(cp.parts)
++            cp.done.set()
++            return
+         rec = room.recovery if room else None
+         if rec is None or not rec.asked or player is not rec.saver:
+             return
+@@ -2758,6 +2956,14 @@ class Server:
+                 room.referee = None
+                 room.referee_token = ""  # no more repairs in this room
+                 log.warning("room %r: the referee disconnected", room.name)
++                if room.checkpoint is not None:
++                    room.checkpoint.failed = True
++                    room.checkpoint.done.set()
++                if self.stopping:
++                    return
++                if room.restored:
++                    self._restored_referee_lost(room)
++                    return
+                 # (Only a repair from the referee's own save fails: a continued
+                 # game's save comes from its host.)
+                 rec = room.recovery
+@@ -2805,6 +3011,8 @@ class Server:
+         if not room.humans():
+             # Nobody left to play with the bots: they go too.
+             self._stop_bots(room)
++            if self.stopping:
++                return  # (the room is on its way to the disk)
+             wait = DROP_WAIT if lost else EMPTY_WAIT
+             if KEEP_PLACES and (wait > 0 or room.empty_since is not None) and \
+                     room.state == "running" and room.referee is not None and room.referee_token and \
+@@ -2934,11 +3142,13 @@ def main(argv: list[str] | None = None) -> None:
+         if data_check:
+             log.info("players must have Theme Hospital data %s", data_check.data)
+         packs_dir = os.environ.get("CORSIXTH_MP_PACKS", "").strip() or None
+-        server = Server(motd=args.motd, max_connections=args.max_connections,
++        from .admin import AdminServer
++        server = AdminServer(motd=args.motd, max_connections=args.max_connections,
+                         max_per_address=args.max_per_address, referee=referee,
+                         max_bots=args.max_bots, build_check=build_check, data_check=data_check,
+                         advisor=Advisor(), packs_dir=packs_dir, shared_bots=bool(args.shared_bots),
+-                        bot_cpu_max=args.bot_cpu_max, bot_mem_spare_mb=args.bot_mem_spare_mb)
++                        bot_cpu_max=args.bot_cpu_max, bot_mem_spare_mb=args.bot_mem_spare_mb,
++                        store=RoomStore.from_env())
+         if server.shared_bots:
+             log.info("the bots of a room play in one shared game (bot_host.lua)")
+         if referee:
+@@ -2955,9 +3165,17 @@ def main(argv: list[str] | None = None) -> None:
+                 loop.add_signal_handler(sig, stop.set)
+             except (NotImplementedError, RuntimeError):
+                 pass  # e.g. Windows; Ctrl+C still raises KeyboardInterrupt
++        await server.start_admin()
++        if server.store is not None:
++            log.info("running games are saved into %s at a stop; %d restored", server.store.folder,
++                     server.restore_rooms())
+         serving = asyncio.create_task(server.serve_forever())
+         await stop.wait()
+         log.info("shutting down")
++        await server.save_rooms()
++        await asyncio.sleep(0.5)  # (the last chat lines on their way)
++        for room in list(server.rooms.values()):
++            server._stop_referee(room)
+         serving.cancel()
+         await server.close()
+ 
+diff --git a/mp_server/tests/test_admin.py b/mp_server/tests/test_admin.py
+new file mode 100644
+index 0000000..d525fdc
+--- /dev/null
++++ b/mp_server/tests/test_admin.py
+@@ -0,0 +1,62 @@
++"""The administration socket (admin.py)."""
++import asyncio
++import json
++
++import pytest
++
++from corsixth_mp import server as srv
++from corsixth_mp.admin import AdminServer
++
++
++async def ask(path, **fields):
++    reader, writer = await asyncio.open_unix_connection(str(path), limit=1 << 24)
++    writer.write(json.dumps(dict(fields, id=1)).encode() + b"\n")
++    await writer.drain()
++    while True:
++        line = json.loads(await asyncio.wait_for(reader.readline(), 5))
++        if line.get("id") == 1:
++            writer.close()
++            return line
++
++
++@pytest.fixture
++def admin(tmp_path, monkeypatch):
++    async def nothing(*args, **kw):
++        pass
++    monkeypatch.setattr(srv, "start_referee", nothing)
++    monkeypatch.setenv("CORSIXTH_MP_ADMIN_SOCKET", str(tmp_path / "a.sock"))
++    monkeypatch.setenv("CORSIXTH_MP_ADMIN_DIR", str(tmp_path / "admin"))
++
++    def run(test):
++        async def go():
++            s = AdminServer(referee=srv.RefereeConfig(binary="x", source="", data=""))
++            await s.start_admin()
++            await test(s, tmp_path / "a.sock")
++        asyncio.run(go())
++    return run
++
++
++def test_rooms_have_places_the_level_has(admin):
++    async def test(s, path):
++        assert (await ask(path, op="create", name="Big", level=1, hospitals=8))["error"] == "bad_value"
++        assert (await ask(path, op="create", name="Three", level=11, hospitals=2))["error"] == "bad_value"
++        assert not s.rooms
++    admin(test)
++
++
++def test_a_ban_stays(admin):
++    async def test(s, path):
++        await ask(path, op="ban", name="Eve", text="no")
++        assert s._banned("10.0.0.1", "EVE") and not s._banned("10.0.0.1", "Adam")
++        assert json.loads((s.admin_dir / "bans.json").read_text())[0]["name"] == "Eve"
++        await ask(path, op="unban", index=0)
++        assert not s._banned("10.0.0.1", "Eve")
++    admin(test)
++
++
++def test_names_of_saves_stay_in_their_folder(admin):
++    async def test(s, path):
++        for name in ("../x", "a/b", ".hidden", ""):
++            assert "error" in await ask(path, op="load", file=name)
++        assert (await ask(path, op="nonsense"))["error"]
++    admin(test)
+diff --git a/mp_server/tests/test_room_store.py b/mp_server/tests/test_room_store.py
+new file mode 100644
+index 0000000..0adf0ea
+--- /dev/null
++++ b/mp_server/tests/test_room_store.py
+@@ -0,0 +1,225 @@
++"""Running games over a restart of the server (room_store.py)."""
++import asyncio
++import json
++
++import pytest
++
++from corsixth_mp import server as srv
++from corsixth_mp.protocol import decode, encode
++from corsixth_mp.room_store import RoomStore
++
++from test_server import Client, connect_referee, start, two_players_in_room
++
++
++@pytest.fixture
++def world(tmp_path, monkeypatch):
++    started, bots = [], []
++
++    async def fake_referee(config, port, room, token):
++        started.append(token)
++
++    async def fake_bot(config, port, room, token, name, mode, stand_in=False, level="normal"):
++        bots.append((token, name, stand_in))
++    monkeypatch.setattr(srv, "start_referee", fake_referee)
++    monkeypatch.setattr(srv, "start_bot", fake_bot)
++
++    class World:
++        folder = tmp_path / "rooms"
++
++        async def server(self, store=True):
++            s = srv.Server(referee=srv.RefereeConfig(binary="x", source="", data=""),
++                           store=RoomStore(self.folder) if store else None)
++            port = await s.start("127.0.0.1", 0)
++            return s, port
++
++        async def token(self, n):
++            for _ in range(200):
++                if len(started) >= n:
++                    return started[n - 1]
++                await asyncio.sleep(0.01)
++            raise AssertionError("no referee started")
++    w = World()
++    w.bots = bots
++    return w
++
++
++async def answer_save(ref, step, data="c2F2ZQ=="):
++    save = await ref.expect("SAVE")
++    ref.send(encode("SAVEDATA", d=data[:4]))
++    ref.send(encode("SAVEDATA", d=data[4:]))
++    ref.send(encode("SAVED", step=step, parts=2))
++    return save
++
++
++async def sync(c):
++    c.send(encode("PING", id=99))
++    await c.expect("PONG")
++
++
++async def join(port, name, seat=None):
++    c = await Client.connect(port, name)
++    c.send(encode("JOIN", room="r1", password="pw", seat=seat))
++    return c
++
++
++async def stopped_game(world):
++    """Alice and Bob play; the server is stopped at the referee's step 10."""
++    s, port = await world.server()
++    a, b = await two_players_in_room(port)
++    await start(a, b)
++    ref = await connect_referee(port, "r1", await world.token(1))
++    await ref.expect("START")
++    a.send("C kind=old peer=1 seq=1 step=9")
++    a.send("C kind=new peer=1 seq=2 step=12")
++    await sync(a)
++    stop = asyncio.create_task(s.save_rooms(5))
++    save = await answer_save(ref, 10)
++    assert save["why"] == "quorum"
++    assert await stop == 1
++    assert "Game saved" in [f for f in [(await a.expect("CHAT", text="Game saved. Join room r1 again "
++                            "under your name in a minute"))["text"]]][0]
++    await s.close()
++    await asyncio.sleep(0.05)
++    assert s.store.path("r1").exists()  # the players' leaving does not end it
++
++
++def test_a_game_goes_on_after_a_restart(world):
++    async def body():
++        await stopped_game(world)
++        s, port = await world.server()
++        assert s.restore_rooms() == 1
++        ref = await connect_referee(port, "r1", await world.token(2))
++        # The referee: no level, the save, only the commands after it, held.
++        assert (await ref.expect("START"))["resume"] == "1"
++        load = await ref.expect("LOAD")
++        assert load["step"] == "10" and load["parts"] == "2" and load["peers"] == "1,2"
++        assert [(await ref.expect("SAVEDATA"))["d"] for _ in range(2)] == ["c2F2", "ZQ=="]
++        await ref.expect("LOADEND")
++        assert "kind=new" in await ref.line()
++        assert (await ref.expect("HOLD"))["why"] == "empty"
++        # The password still counts.
++        x = await Client.connect(port, "Bob")
++        x.send(encode("JOIN", room="r1", password="wrong"))
++        assert (await x.expect("ERROR"))["code"] == "bad_password"
++        await x.close()
++        # Bob is back: his place, a stand-in for Alice.
++        b = await join(port, "Bob")
++        joined = await b.expect("JOINED")
++        assert joined["peer"] == "2" and joined["owner"] == "1"
++        assert (await b.expect("START"))["resume"] == "1"
++        for _ in range(100):
++            if world.bots:
++                break
++            await asyncio.sleep(0.01)
++        token, name, stand_in = world.bots[0]
++        assert name == "Alice" and stand_in
++        r, w = await asyncio.open_connection("127.0.0.1", port)
++        bot = Client(r, w)
++        bot.send(encode("HELLO", proto=1, name="x", build="b1", role="bot", room="r1", token=token))
++        await bot.expect("JOINED")
++        # Never from before the save it loads itself.
++        save = await answer_save(ref, 10)
++        assert save["step"] == "10"
++        for c in (b, bot, ref):
++            assert (await c.expect("LOAD"))["standins"] == "1"
++            await c.expect("LOADEND")
++            assert "kind=new" in await c.expect("C")
++            await c.expect("RESUME")
++        # Alice is back too: her own place, not the bot's any more.
++        a = await join(port, "Alice")
++        assert (await a.expect("JOINED"))["peer"] == "1"
++        await s.close()
++    asyncio.run(body())
++
++
++def test_two_restarts_with_nobody_back(world):
++    async def body():
++        await stopped_game(world)
++        before = json.loads(next(world.folder.glob("*.json")).read_text())
++        s, port = await world.server()
++        assert s.restore_rooms() == 1
++        assert await s.save_rooms(1) == 1  # (no referee needed: the file is good)
++        await s.close()
++        assert json.loads(next(world.folder.glob("*.json")).read_text()) == before
++        s, port = await world.server()
++        assert s.restore_rooms() == 1
++        await s.close()
++    asyncio.run(body())
++
++
++def test_an_updated_server_goes_on_in_its_build(world):
++    async def body():
++        await stopped_game(world)
++        s, port = await world.server()
++        s.restore_rooms()
++        ref = await connect_referee(port, "r1", await world.token(2), build="b2")
++        await ref.expect("HOLD")
++        b = await Client.connect(port, "Bob", build="b2")
++        b.send(encode("JOIN", room="r1", password="pw"))
++        assert (await b.expect("JOINED"))["peer"] == "2"
++        await s.close()
++    asyncio.run(body())
++
++
++def test_a_save_the_referee_cannot_load_stays(world):
++    async def body():
++        await stopped_game(world)
++        s, port = await world.server()
++        s.restore_rooms()
++        ref = await connect_referee(port, "r1", await world.token(2))
++        await ref.expect("HOLD")
++        await ref.close()
++        await asyncio.sleep(0.05)
++        assert "r1" not in s.rooms and s.store.path("r1").exists()
++        await s.close()
++    asyncio.run(body())
++
++
++def test_a_game_that_ends_normally_does_not_come_back(world):
++    async def body():
++        await stopped_game(world)
++        s, port = await world.server()
++        s.restore_rooms()
++        ref = await connect_referee(port, "r1", await world.token(2))
++        await ref.expect("HOLD")
++        b = await join(port, "Bob")
++        await b.expect("JOINED")
++        b.send("QUIT")
++        await asyncio.sleep(0.1)
++        assert "r1" not in s.rooms
++        assert not s.store.path("r1").exists() and len(list(s.store.ended.iterdir())) == 1
++        await s.close()
++    asyncio.run(body())
++
++
++def test_a_silent_referee_falls_back_to_the_shared_save(world):
++    async def body():
++        s, port = await world.server()
++        a, b = await two_players_in_room(port)
++        await start(a, b)
++        ref = await connect_referee(port, "r1", await world.token(1))
++        await ref.expect("START")
++        # Without any save: named as not saved, and no file.
++        assert await s.save_rooms(0.1) == 0
++        assert not s.store.path("r1").exists()
++        s.stopping = False
++        room = s.rooms["r1"]
++        room.base_save = (5, ["YWJj"])
++        a.send("C kind=k peer=1 seq=1 step=7")
++        await sync(a)
++        assert await s.save_rooms(0.1) == 1
++        data = s.store.read_all()[0]
++        assert data["step"] == 5 and len(data["commands"]) == 1
++        await s.close()
++    asyncio.run(body())
++
++
++def test_nobody_comes_in_while_it_stops_and_a_plain_server_is_as_before(world):
++    async def body():
++        s, port = await world.server(store=False)
++        assert await s.save_rooms() == 0 and s.restore_rooms() == 0
++        r, w = await asyncio.open_connection("127.0.0.1", port)
++        w.write(b"HELLO proto=1 name=x build=b\n")
++        assert decode((await r.readline()).decode())[1]["code"] == "busy"
++        await s.close()
++    asyncio.run(body())
+diff --git a/scripts/multiplayer/referee.lua b/scripts/multiplayer/referee.lua
+index 39791fa..3dc3ede 100644
+--- a/scripts/multiplayer/referee.lua
++++ b/scripts/multiplayer/referee.lua
+@@ -319,6 +319,11 @@ local function run()
+   lobby.log = log
+   the_lobby = lobby
+   log("connected as " .. lobby.build)
++  -- THAdmin: questions and changes from the administration (referee_admin.lua).
++  do
++    local admin = loadfile(source_dir .. "/scripts/multiplayer/referee_admin.lua")
++    if admin then admin()(lobby, log) end
++  end
+   if learning then
+     local names = {}
+     for n in pairs(experts) do names[#names + 1] = n end
+diff --git a/scripts/multiplayer/referee_admin.lua b/scripts/multiplayer/referee_admin.lua
+new file mode 100644
+index 0000000..a63c023
+--- /dev/null
++++ b/scripts/multiplayer/referee_admin.lua
+@@ -0,0 +1,701 @@
++-- THAdmin: questions about the referee's game and changes of it.
++--
++-- The server sends ADMIN lines (id, part, parts, d = JSON {op=..., edit=true
++-- for a change}). A question is answered at once. Changes wait for the save
++-- the server asks for while everybody is held: they are made just before it,
++-- and then every game loads that save. Answers go back as ADMINR lines.
++local json = {}
++do -- a small JSON reader and writer
++  local esc = {['"'] = '"', ["\\"] = "\\", ["/"] = "/", b = "\b", f = "\f", n = "\n", r = "\r", t = "\t"}
++  function json.read(s)
++    local pos, value = 1, nil
++    local function skip() pos = s:find("%S", pos) or #s + 1 end
++    local function text()
++      local out = {}
++      pos = pos + 1
++      while true do
++        local a = s:find('["\\]', pos)
++        assert(a, "bad JSON")
++        out[#out + 1] = s:sub(pos, a - 1)
++        if s:sub(a, a) == '"' then pos = a + 1 return table.concat(out) end
++        local c = s:sub(a + 1, a + 1)
++        if c == "u" then
++          local n = tonumber(s:sub(a + 2, a + 5), 16)
++          pos = a + 6
++          if n >= 0xD800 and n < 0xDC00 then
++            n = 0x10000 + (n - 0xD800) * 1024 + tonumber(s:sub(pos + 2, pos + 5), 16) - 0xDC00
++            pos = pos + 6
++          end
++          out[#out + 1] = utf8.char(n)
++        else
++          out[#out + 1], pos = esc[c], a + 2
++        end
++      end
++    end
++    function value()
++      skip()
++      local c = s:sub(pos, pos)
++      if c == "{" or c == "[" then
++        local t, close = {}, c == "{" and "}" or "]"
++        pos = pos + 1
++        skip()
++        while s:sub(pos, pos) ~= close do
++          if c == "{" then
++            skip()
++            local k = text()
++            skip()
++            pos = pos + 1
++            t[k] = value()
++          else
++            t[#t + 1] = value()
++          end
++          skip()
++          if s:sub(pos, pos) == "," then pos = pos + 1 end
++          skip()
++          assert(pos <= #s, "bad JSON")
++        end
++        pos = pos + 1
++        return t
++      elseif c == '"' then
++        return text()
++      end
++      local word = s:match("^[%w%.%+%-]+", pos)
++      assert(word, "bad JSON")
++      pos = pos + #word
++      if word == "true" then return true elseif word == "false" then return false elseif word == "null" then return nil end
++      return assert(math.tointeger(tonumber(word)) or tonumber(word), "bad JSON")
++    end
++    return value()
++  end
++  json.array = {}
++  function json.write(v)
++    local t = type(v)
++    if t == "table" then
++      local parts = {}
++      if #v > 0 or getmetatable(v) == json.array then
++        for i = 1, #v do parts[i] = json.write(v[i]) end
++        return "[" .. table.concat(parts, ",") .. "]"
++      end
++      for k, x in pairs(v) do parts[#parts + 1] = json.write(tostring(k)) .. ":" .. json.write(x) end
++      return "{" .. table.concat(parts, ",") .. "}"
++    elseif t == "number" then
++      if v ~= v or v == math.huge or v == -math.huge then return "0" end
++      return math.type(v) == "integer" and tostring(v) or string.format("%.6g", v)
++    elseif t == "boolean" then
++      return tostring(v)
++    elseif t == "nil" then
++      return "null"
++    end
++    return '"' .. tostring(v):gsub('[%c"\\]', function(c) return string.format("\\u%04x", c:byte()) end) .. '"'
++  end
++end
++local function list(t) return setmetatable(t or {}, json.array) end
++
++local function text(v)
++  return (tostring(v == nil and "" or v):gsub("^<LocalisedString> Current value:", ""))
++end
++local function refuse(code, detail) error({code = code, detail = detail}, 0) end
++local function world() return TheApp.world or refuse("no_world") end
++local function whole(v) return math.floor((tonumber(v) or 0) + 0.5) end
++
++local function hospital(f)
++  local h = world().hospitals[tonumber(f.hospital) or 0]
++  if not h or h.is_in_world == false then refuse("no_hospital") end
++  return h
++end
++local function index_of(h)
++  for i, x in ipairs(world().hospitals) do if x == h then return i end end
++  return 0
++end
++
++-- People and objects keep their number (mp_id) in every game and save.
++local function find(id, what)
++  for _, e in ipairs(world().entities) do
++    if e.mp_id == tonumber(id) or (e.mp_id == nil and e.creation_index == tonumber(id)) then return e end
++  end
++  refuse(what or "no_item")
++end
++local function id_of(e) return e.mp_id or e.creation_index or 0 end
++local function numbered()
++  local n = 0
++  for _, e in ipairs(world().entities) do
++    if not e.mp_id then
++      n = n + 1
++      e.mp_id = 9000000 + n
++    end
++  end
++end
++
++local function date_text()
++  local d = world():date()
++  return string.format("%04d-%02d-%02d", d:year(), d:monthOfYear(), d:dayOfMonth())
++end
++
++local STAFF = {Doctor = true, Nurse = true, Handyman = true, Receptionist = true}
++local function is_staff(e) return e.profile ~= nil and STAFF[e.humanoid_class] or (e.profile and class.is(e, Staff)) end
++
++local function hospital_info(i, h)
++  local staff = {Doctor = 0, Nurse = 0, Handyman = 0, Receptionist = 0}
++  local wages = 0
++  for _, s in ipairs(h.staff or {}) do
++    local c = s.profile and s.profile.humanoid_class or s.humanoid_class
++    staff[c] = (staff[c] or 0) + 1
++    wages = wages + (s.profile and s.profile.wage or 0)
++  end
++  local rooms, plots = 0, 0
++  for _, r in pairs(world().rooms) do if r.hospital == h and r.is_active ~= false then rooms = rooms + 1 end end
++  local th = world().map.th
++  for p = 1, (th.getPlotCount and th:getPlotCount() or 0) do
++    if th:getPlotOwner(p) == h:getPlayerIndex() then plots = plots + 1 end
++  end
++  local coop = world().mp_coop
++  return {id = i, name = text(h.name), balance = whole(h.balance), loan = whole(h.loan), value = whole(h.value),
++    reputation = whole(h.reputation), money_in = whole(h.money_in), money_out = whole(h.money_out), cured = h.num_cured,
++    deaths = h.num_deaths, visitors = h.num_visitors, not_cured = h.not_cured, patients = #(h.patients or {}),
++    explosions = h.num_explosions, wages = whole(wages), rooms = rooms, plots = plots, opened = h.opened and true or false,
++    staff = list({staff.Doctor, staff.Nurse, staff.Handyman, staff.Receptionist}),
++    colour = coop and coop.colours and coop.colours[i] or i, team = coop and coop.teams and coop.teams[i] or 0,
++    away = h.mp_player_away and true or false, bot = coop and coop.bot_hospitals and coop.bot_hospitals[i] or false,
++    heating = h.heating and h.heating.radiator_heat or 0, boiler = h.heating and h.heating.heating_broke and true or false,
++    epidemics_disabled = h.epidemics_disabled and true or false, epidemic = h.epidemic ~= nil,
++    ratholes = #(h.ratholes or {}), interest = h.interest_rate, percentage_cured = whole(h.percentage_cured)}
++end
++
++local function staff_info(s)
++  local p = s.profile
++  local room = s:getRoom()
++  local function part(v) return v and v ~= 0 and (type(v) == "number" and v or 1) or 0 end
++  return {id = id_of(s), hospital = index_of(s.hospital), kind = p.humanoid_class, name = text(p:getFullName()), wage = whole(p.wage),
++    skill = p.skill, fatigue = s.attributes and s.attributes.fatigue or 0, happiness = s.attributes and s.attributes.happiness or 0,
++    junior = p.is_junior and true or false, consultant = p.is_consultant and true or false,
++    surgeon = part(p.is_surgeon), psychiatrist = part(p.is_psychiatrist), researcher = part(p.is_researcher),
++    x = s.tile_x, y = s.tile_y, room = room and text(room.room_info.name) or "", fired = s.fired and true or false}
++end
++
++local function patient_info(p)
++  local a = p.attributes or {}
++  return {id = id_of(p), hospital = index_of(p.hospital), disease = p.disease and text(p.disease.name) or "", x = p.tile_x, y = p.tile_y,
++    health = a.health or 0, happiness = a.happiness or 0, thirst = a.thirst or 0, warmth = a.warmth or 0,
++    diagnosed = p.diagnosed and true or false, progress = p.diagnosis_progress or 0, cured = p.cured and true or false,
++    going_home = p.going_home and true or false, dead = p.dead and true or false, infected = p.infected and true or false,
++    emergency = p.is_emergency and true or false, room = p:getRoom() and text(p:getRoom().room_info.name) or ""}
++end
++
++local function room_info(n, r)
++  local queue = r.door and r.door.queue
++  return {id = n, hospital = index_of(r.hospital), kind = r.room_info.id, name = text(r.room_info.name), x = r.x, y = r.y, w = r.width, h = r.height,
++    queue = queue and queue:reportedSize() or 0, crashed = r.crashed and true or false, active = r.is_active ~= false,
++    door_x = r.door and r.door.tile_x, door_y = r.door and r.door.tile_y}
++end
++
++local function machine_info(m)
++  local room = m:getRoom()
++  return {id = id_of(m), hospital = index_of(m.hospital), kind = m.object_type.id, name = text(m.object_type.name), x = m.tile_x, y = m.tile_y,
++    strength = m.strength or 0, used = m.times_used or 0, total = m.total_usage or 0, left = m:getRemainingUses(),
++    room = room and text(room.room_info.name) or ""}
++end
++
++local ask, change = {}, {}
++
++function ask.summary()
++  local hs = list()
++  for i, h in ipairs(world().hospitals) do if h.is_in_world ~= false then hs[#hs + 1] = hospital_info(i, h) end end
++  local m = world().map
++  return {date = date_text(), hour = world():date():hourOfDay(), speed = world().mp_speed, width = m.width, height = m.height,
++    level = text(m.level_name), hospitals = hs, entities = #world().entities, people = 0, step = TheApp.mp_session and TheApp.mp_session.step or 0,
++    memory = whole(collectgarbage("count")), earthquakes_off = world().earthquake and world().earthquake.disabled and true or false,
++    -- how long this game needs for the steps it ran (tick_cost, run by the hooks below)
++    cost = change.cost and change.cost() or 0}
++end
++function ask.staff(f)
++  numbered()
++  local out = list()
++  for i, h in ipairs(world().hospitals) do
++    if not f.hospital or f.hospital == i then
++      for _, s in ipairs(h.staff or {}) do if s.profile and not s.fired then out[#out + 1] = staff_info(s) end end
++    end
++  end
++  return out
++end
++function ask.patients(f)
++  numbered()
++  local out = list()
++  for _, e in ipairs(world().entities) do
++    if class.is(e, Patient) and e.hospital and (not f.hospital or f.hospital == index_of(e.hospital)) then out[#out + 1] = patient_info(e) end
++  end
++  return out
++end
++function ask.rooms(f)
++  local out = list()
++  for n, r in pairs(world().rooms) do
++    if r.room_info and (not f.hospital or f.hospital == index_of(r.hospital)) then out[#out + 1] = room_info(n, r) end
++  end
++  table.sort(out, function(a, b) return a.id < b.id end)
++  return out
++end
++function ask.machines(f)
++  numbered()
++  local out = list()
++  for _, e in ipairs(world().entities) do
++    if class.is(e, Machine) and (not f.hospital or f.hospital == index_of(e.hospital)) then out[#out + 1] = machine_info(e) end
++  end
++  return out
++end
++function ask.plots()
++  local out, m = list(), world().map
++  local at = {}
++  for y = 1, m.height do
++    for x = 1, m.width do
++      local p = m.th:getCellFlags(x, y).parcelId
++      if p and p > 0 then
++        local a = at[p] or {0, 0, 0}
++        at[p] = {a[1] + x, a[2] + y, a[3] + 1}
++      end
++    end
++  end
++  for p, a in pairs(at) do
++    out[#out + 1] = {id = p, owner = m.th:getPlotOwner(p), tiles = a[3], price = whole(m:getParcelPrice(p)),
++      x = whole(a[1] / a[3]), y = whole(a[2] / a[3])}
++  end
++  table.sort(out, function(a, b) return a.id < b.id end)
++  return out
++end
++function ask.diseases(f)
++  local out = list()
++  for id, c in pairs(hospital(f).disease_casebook) do
++    if c.disease then
++      out[#out + 1] = {id = id, name = text(c.disease.name), price = c.price, reputation = c.reputation, discovered = c.discovered and true or false,
++        effectiveness = c.cure_effectiveness, recoveries = c.recoveries, fatalities = c.fatalities, money = whole(c.money_earned),
++        pseudo = c.pseudo and true or false}
++    end
++  end
++  table.sort(out, function(a, b) return a.name < b.name end)
++  return out
++end
++function ask.catalogue()
++  local rooms, objects = list(), list()
++  for _, r in ipairs(TheApp.rooms) do rooms[#rooms + 1] = {id = r.id, name = text(r.name)} end
++  for _, o in pairs(TheApp.objects) do if o.id then objects[#objects + 1] = {id = o.id, name = text(o.name)} end end
++  local diseases = list()
++  for _, d in ipairs(TheApp.diseases) do if not d.pseudo then diseases[#diseases + 1] = {id = d.id, name = text(d.name)} end end
++  local cheats = list()
++  for _, c in ipairs(Cheats(world().hospitals[1]).cheat_list) do cheats[#cheats + 1] = c.name end
++  return {rooms = rooms, objects = objects, diseases = diseases, cheats = cheats}
++end
++
++-- The whole map for the browser, which draws it from the game's own pictures:
++-- four layers of block numbers (floor, north wall, west wall, shadow) row by
++-- row, the owner of each tile, and what stands and walks on it.
++function ask.map()
++  numbered()
++  local m = world().map
++  local th, w, h = m.th, m.width, m.height
++  local layers, owners = {{}, {}, {}, {}}, {}
++  for y = 1, h do
++    for x = 1, w do
++      local n = #owners + 1
++      local a, b, c, d = th:getCell(x, y)
++      layers[1][n], layers[2][n], layers[3][n], layers[4][n] = a or 0, b or 0, c or 0, d or 0
++      local fl = th:getCellFlags(x, y)
++      owners[n] = (fl.owner or 0) + (fl.hospital and 16 or 0)
++    end
++  end
++  local objects, people = list(), list()
++  for _, e in ipairs(world().entities) do
++    if e.tile_x then
++      if e.object_type then
++        objects[#objects + 1] = list({id_of(e), e.tile_x, e.tile_y, e.object_type.id, e.direction or "", index_of(e.hospital)})
++      elseif e.humanoid_class then
++        people[#people + 1] = list({id_of(e), e.tile_x, e.tile_y, e.humanoid_class, index_of(e.hospital), is_staff(e) and 1 or 0})
++      end
++    end
++  end
++  -- (Runs of equal numbers as "value*count": most of a map is grass.)
++  local function pack(t)
++    local out, i = {}, 1
++    while i <= #t do
++      local j = i
++      while t[j + 1] == t[i] do j = j + 1 end
++      out[#out + 1] = j > i and (t[i] .. "*" .. (j - i + 1)) or tostring(t[i])
++      i = j + 1
++    end
++    return table.concat(out, ",")
++  end
++  return {width = w, height = h, date = date_text(), layers = list({pack(layers[1]), pack(layers[2]), pack(layers[3]), pack(layers[4])}),
++    owners = pack(owners), objects = objects, people = people, rooms = ask.rooms({})}
++end
++function ask.tile(f)
++  numbered()
++  local x, y = whole(f.x), whole(f.y)
++  local m = world().map
++  if x < 1 or y < 1 or x > m.width or y > m.height then refuse("bad_tile") end
++  local fl = m.th:getCellFlags(x, y)
++  local out = {x = x, y = y, owner = fl.owner or 0, plot = fl.parcelId or 0, passable = fl.passable and true or false,
++    inside = fl.hospital and true or false, items = list(), litter = 0, heat = m.th:getCellTemperature(x, y) or 0}
++  local r = world():getRoom(x, y)
++  if r then for n, x2 in pairs(world().rooms) do if x2 == r then out.room = room_info(n, r) end end end
++  for _, e in ipairs(world().entities) do
++    if e.tile_x == x and e.tile_y == y then
++      if e.profile and is_staff(e) then local i = staff_info(e) i.type = "staff" out.items[#out.items + 1] = i
++      elseif class.is(e, Patient) then local i = patient_info(e) i.type = "patient" out.items[#out.items + 1] = i
++      elseif class.is(e, Machine) then local i = machine_info(e) i.type = "machine" out.items[#out.items + 1] = i
++      elseif e.object_type then
++        out.items[#out.items + 1] = {type = "object", id = id_of(e), kind = e.object_type.id, name = text(e.object_type.name), hospital = index_of(e.hospital)}
++      end
++    end
++  end
++  return out
++end
++
++-- Changes ---------------------------------------------------------------------
++
++function change.speed(f) world().mp_speed = f.speed world():applySharedSpeed(f.speed) end
++
++-- Everybody waits until all have read the briefing or the annual report: go on.
++function change.skip_wait() if not world().mp_hold then refuse("refused") end world().mp_hold = nil end
++
++local LIMITS = {balance = {-1e9, 1e9}, loan = {0, 1e8}, value = {0, 1e9}, reputation = {0, 1000}, deaths = {0, 1e6}, cured = {0, 1e6},
++  heating = {0, 1}, interest = {0, 1}, visitors = {0, 1e7}}
++function change.hospital(f)
++  local h, v = hospital(f), f.value
++  local lim = LIMITS[f.field]
++  if lim then
++    v = tonumber(v)
++    if not v or v < lim[1] or v > lim[2] then refuse("bad_value") end
++  end
++  if f.field == "name" then
++    if type(v) ~= "string" or v == "" or #v > 60 then refuse("bad_value") end
++    h.name = v
++  elseif f.field == "balance" then
++    -- (Not a transaction: the bank's list would have no word for it.)
++    h.balance = whole(v)
++  elseif f.field == "reputation" then
++    h.reputation_account.credit = h.reputation_account.weight * v / 500
++    h:updateReputation()
++    h.reputation = whole(v)
++  elseif f.field == "heating" then h.heating.radiator_heat = v
++  elseif f.field == "boiler" then
++    h.heating.heating_broke = v and true or nil
++    if not v then h.heating.curr_setting = nil end
++  elseif f.field == "interest" then h.interest_rate = v
++  elseif f.field == "deaths" then h.num_deaths = whole(v)
++  elseif f.field == "cured" then h.num_cured = whole(v)
++  elseif f.field == "visitors" then h.num_visitors = whole(v)
++  elseif f.field == "epidemics_disabled" then
++    if v and h.cancelEpidemics then h:cancelEpidemics() end
++    h.epidemics_disabled = v and true or false
++  elseif f.field == "opened" then h.opened = v and true or false
++  elseif f.field == "loan" or f.field == "value" then h[f.field] = whole(v)
++  else refuse("bad_value") end
++  return hospital_info(index_of(h), h)
++end
++
++function change.cheat(f)
++  local h = hospital(f)
++  local cheats = h.hosp_cheats or Cheats(h)
++  if f.name == "money" and f.value then h:receiveMoney(whole(f.value), "THAdmin") return end
++  if f.name == "win_level" or f.name == "lose_level" then
++    local n = h:getPlayerIndex()
++    if f.name == "win_level" then world():winGame(n) else world():loseGame(n, "THAdmin") end
++    return
++  end
++  if f.name == "repair_all_machines" then
++    for _, e in ipairs(world().entities) do
++      if class.is(e, Machine) and e.hospital == h and e:getRoom() then e:machineRepaired(e:getRoom(), false) end
++    end
++    return
++  end
++  for n, c in ipairs(cheats.cheat_list) do
++    if c.name == f.name then
++      local ok, message = c.func(cheats)
++      if ok == false then refuse("refused", text(message)) end
++      return {message = message and text(message) or nil}
++    end
++  end
++  refuse("bad_value")
++end
++
++function change.staff(f)
++  numbered()
++  local s = find(f.item, "no_staff")
++  local p = s.profile or refuse("no_staff")
++  local v = f.value
++  if f.field == "fire" then s.message_callback = nil s:fire() return end
++  if f.field == "wage" then
++    if whole(v) < 0 or whole(v) > 100000 then refuse("bad_value") end
++    p.wage = whole(v)
++    s.quitting_in = nil
++  elseif f.field == "skill" then
++    if v < 0 or v > 1 then refuse("bad_value") end
++    p:setSkill(v)
++    if p.humanoid_class == "Doctor" and s.updateStaffTitle then s:updateStaffTitle() end
++  elseif f.field == "fatigue" or f.field == "happiness" then
++    if v < 0 or v > 1 then refuse("bad_value") end
++    s.attributes[f.field] = v
++    if f.field == "fatigue" and v < 0.5 then s:setMood("tired", "deactivate") end
++  elseif f.field == "surgeon" or f.field == "psychiatrist" or f.field == "researcher" then
++    if p.humanoid_class ~= "Doctor" then refuse("bad_value") end
++    p["is_" .. f.field] = v and 1 or 0
++    if s.updateStaffTitle then s:updateStaffTitle() end
++  elseif f.field == "hospital" then
++    refuse("not_available")
++  else refuse("bad_value") end
++  return staff_info(s)
++end
++
++function change.hire(f)
++  local h, kind = hospital(f), f.kind
++  if not STAFF[kind] then refuse("bad_value") end
++  local w = world()
++  local profile = StaffProfile(w, kind, _S.staff_class[kind:lower()])
++  if kind == "Doctor" then
++    local skill = f.skill or 0.6
++    profile:initDoctor(f.psychiatrist and 1 or 0, f.surgeon and 1 or 0, f.researcher and 1 or 0, skill < 0.4 and 1 or nil, skill > 0.8 and 1 or nil, skill)
++  else
++    profile:init(f.skill or 0.6)
++  end
++  if f.wage then profile.wage = whole(f.wage) end
++  local x, y = whole(f.x), whole(f.y)
++  if x < 1 or y < 1 or x > w.map.width or y > w.map.height or not w.map.th:getCellFlags(x, y).passable or not h:isInHospital(x, y) then refuse("bad_tile") end
++  local staff = w:newEntity(kind, 2)
++  staff:setProfile(profile)
++  staff:setTile(x, y)
++  staff:onPlaceInCorridor()
++  h:addStaff(staff)
++  staff:setHospital(h)
++  numbered()
++  return staff_info(staff)
++end
++
++function change.patient(f)
++  numbered()
++  local p = find(f.item, "no_patient")
++  if not class.is(p, Patient) then refuse("no_patient") end
++  local v = f.value
++  if f.field == "cure" then
++    if p.cured or p.going_home then refuse("refused") end
++    p:cure()
++    p:goHome("cured", p.disease.id)
++  elseif f.field == "send_home" then p:goHome("kicked")
++  elseif f.field == "diagnose" then p:setDiagnosed()
++  elseif f.field == "kill" then p:setHospital(p.hospital) p:die()
++  elseif f.field == "health" or f.field == "happiness" or f.field == "thirst" or f.field == "warmth" then
++    if v < 0 or v > 1 then refuse("bad_value") end
++    p.attributes[f.field] = v
++  else refuse("bad_value") end
++end
++
++function change.spawn(f)
++  local h = hospital(f)
++  for _ = 1, math.min(50, math.max(1, whole(f.count or 1))) do
++    local p = world():spawnPatient(h)
++    if p and f.disease and f.disease ~= "" then
++      for _, d in ipairs(TheApp.diseases) do if d.id == f.disease then p:setDisease(d) end end
++    end
++  end
++end
++
++function change.machine(f)
++  numbered()
++  local m = find(f.item, "no_machine")
++  if not class.is(m, Machine) then refuse("no_machine") end
++  if f.field == "repair" then m:machineRepaired(m:getRoom(), false)
++  elseif f.field == "replace" then m:replaceMachine(0)
++  elseif f.field == "strength" then
++    if whole(f.value) < 1 or whole(f.value) > 99 then refuse("bad_value") end
++    m.strength = whole(f.value)
++  elseif f.field == "used" then
++    if whole(f.value) < 0 or whole(f.value) >= m.strength then refuse("bad_value") end
++    m.times_used = whole(f.value)
++  elseif f.field == "explode" then
++    local r = m:getRoom() or refuse("refused")
++    m:explodeMachine(r)
++  else refuse("bad_value") end
++  if m.updateDynamicInfo and not m.crashed then pcall(m.updateDynamicInfo, m) end
++end
++
++function change.plot(f)
++  local m, p, owner = world().map, whole(f.item), whole(f.value)
++  if owner < 0 or owner > #world().hospitals then refuse("bad_value") end
++  local before = m.th:getPlotOwner(p)
++  for _, r in pairs(world().rooms) do
++    if m.th:getCellFlags(r.x, r.y).parcelId == p then refuse("plot_in_use") end
++  end
++  if before > 0 then
++    local own = world().hospitals[before].ownedPlots
++    for i = #own, 1, -1 do if own[i] == p then table.remove(own, i) end end
++  end
++  world():setPlotOwner(p, owner)
++  if owner > 0 then table.insert(world().hospitals[owner].ownedPlots, p) end
++end
++
++function change.object(f)
++  local w = world()
++  if f.field == "remove" then
++    numbered()
++    local e = find(f.item)
++    if not e.object_type then refuse("no_item") end
++    if e:getRoom() or e.object_type.class == "Door" or e.object_type.thob == nil then refuse("in_room") end
++    w:destroyEntity(e)
++    return
++  end
++  local h, x, y = hospital(f), whole(f.x), whole(f.y)
++  local kind
++  for _, o in pairs(TheApp.objects) do if o.id == f.kind then kind = o end end
++  if not kind or not kind.corridor_object then refuse("bad_value") end
++  if x < 1 or y < 1 or not h:isInHospital(x, y) or not w:isTileEmpty(x, y, true) then refuse("bad_tile") end
++  w:newObject(f.kind, x, y, f.direction or "north", nil, h)
++end
++
++function change.litter(f)
++  local h = hospital(f)
++  local n = 0
++  for i = #world().entities, 1, -1 do
++    local e = world().entities[i]
++    if e.object_type and e.object_type.id == "litter" and e.tile_x and h:isInHospital(e.tile_x, e.tile_y) then
++      e:remove()
++      n = n + 1
++    end
++  end
++  return {removed = n}
++end
++
++function change.disease(f)
++  local c = hospital(f).disease_casebook[f.item] or refuse("bad_value")
++  if f.field == "price" then
++    if f.value < 0.5 or f.value > 2 then refuse("bad_value") end
++    c.price = f.value
++  elseif f.field == "effectiveness" then
++    if f.value < 0 or f.value > 100 then refuse("bad_value") end
++    c.cure_effectiveness = f.value
++  elseif f.field == "discover" then hospital(f).research:discoverDisease(c.disease)
++  else refuse("bad_value") end
++end
++
++function change.date(f) if f.value == "month" then world():setEndMonth() elseif f.value == "year" then world():setEndYear() else refuse("bad_value") end end
++function change.earthquake(f)
++  local q = world().earthquake
++  if f.value == "start" then if q:createEarthquake() == false then refuse("refused") end else q.disabled = f.value == "off" end
++end
++
++-- A line in the players' own windows: the adviser, or a fax that stays until
++-- it is closed. (Everybody loads the save, so it is there for its hospital.)
++function change.message(f)
++  local count = 0
++  for i, h in ipairs(world().hospitals) do
++    if h.is_in_world ~= false and (not f.hospital or f.hospital == 0 or f.hospital == i) then
++      local lines = list()
++      for l in (f.text .. "\n"):gmatch("(.-)\n") do if l ~= "" then lines[#lines + 1] = {text = l} end end
++      local message = {}
++      for n = 1, #lines do message[n] = {text = lines[n].text} end
++      message.choices = {{text = "OK", choice = "close"}}
++      local before = world().mp_local_index
++      world().mp_local_index = i
++      local ok, err = pcall(function() world().ui.bottom_panel:queueMessage("information", message, nil, nil, nil, nil, h) end)
++      world().mp_local_index = before
++      if not ok then refuse("refused", err) end
++      count = count + 1
++    end
++  end
++  return {sent = count}
++end
++
++-- The console: a piece of Lua in the game's own surroundings.
++function change.lua(f)
++  local out = {}
++  local env = setmetatable({print = function(...)
++    local t = {...}
++    for i = 1, select("#", ...) do t[i] = tostring(t[i]) end
++    out[#out + 1] = table.concat(t, "\t")
++  end, world = TheApp.world, app = TheApp, hospitals = TheApp.world and TheApp.world.hospitals}, {__index = _G, __newindex = _G})
++  local fn, err = load("return " .. f.code, "=console", "t", env)
++  if not fn then fn, err = load(f.code, "=console", "t", env) end
++  if not fn then refuse("lua", err) end
++  local r = {pcall(fn)}
++  if not r[1] then refuse("lua", tostring(r[2])) end
++  for i = 2, #r do out[#out + 1] = tostring(r[i]) end
++  return {text = table.concat(out, "\n")}
++end
++ask.lua = change.lua
++
++-- The connection --------------------------------------------------------------
++
++return function(lobby, log)
++  local waiting, parts = {}, {}
++  local function answer(id, data)
++    local s = json.write(data)
++    local n = 0
++    repeat
++      local piece = s:sub(n + 1, n + 12000)
++      n = n + #piece
++      lobby:send("ADMINR", {id = id, d = piece, last = n >= #s and 1 or 0})
++    until n >= #s
++  end
++  local function run(id, handlers, f)
++    local handler = handlers[f.op]
++    local ok, result
++    if handler then
++      ok, result = xpcall(handler, function(e) return type(e) == "table" and e or {code = "failed", detail = debug.traceback(tostring(e))} end, f)
++    else
++      ok, result = false, {code = "unknown_op", detail = f.op}
++    end
++    if not ok then log("admin " .. tostring(f.op) .. ": " .. tostring(result.code) .. " " .. tostring(result.detail or "")) end
++    answer(id, ok and {result = result} or {error = result.code, detail = result.detail})
++    return ok or result.code ~= "failed" and result.code ~= "lua"
++  end
++  function MultiplayerLobby:_onADMIN(m)
++    local p = parts[m.id] or {}
++    parts[m.id] = p
++    p[tonumber(m.part)] = m.d
++    if #p < tonumber(m.parts) then return end
++    parts[m.id] = nil
++    local ok, f = pcall(json.read, table.concat(p))
++    if not ok then answer(m.id, {error = "bad_request", detail = f}) return end
++    if m.edit == "1" then waiting[#waiting + 1] = {m.id, f} else run(m.id, ask, f) end
++  end
++  -- How long the steps take: the time between two rounds that ran one.
++  local spent, steps, clock = 0, 0, os.clock
++  local tick = TheApp.onTick
++  TheApp.onTick = function(...)
++    local s, t = TheApp.mp_session and TheApp.mp_session.step or 0, clock()
++    local r = tick(...)
++    local ran = (TheApp.mp_session and TheApp.mp_session.step or 0) - s
++    if ran > 0 then spent, steps = spent + clock() - t, steps + ran end
++    return r
++  end
++  change.cost = function()
++    local c = steps > 0 and spent / steps * 1000 or 0
++    spent, steps = 0, 0
++    return c
++  end
++  local save = MultiplayerLobby.serviceSaves
++  function MultiplayerLobby:serviceSaves(session)
++    if session.save_at and session.step >= session.save_at and TheApp.world and #waiting > 0 then
++      local now, sound = waiting, true
++      waiting = {}
++      local before
++      session:withoutBlueprints(function() before = SaveGame() end)
++      for _, w in ipairs(now) do
++        session.applying = true
++        sound = run(w[1], change, w[2]) and sound
++        session.applying = false
++      end
++      if not sound then
++        -- A change that broke off half way may have left anything: everybody
++        -- (this game too) goes on from the game before it.
++        log("admin: a change failed; back to the game before it")
++        local real = SaveGame
++        rawset(_G, "SaveGame", function() return before end)
++        local ok, err = pcall(save, self, session)
++        rawset(_G, "SaveGame", real)
++        if session.held ~= true or not next(self.start_peers or {}) then
++          local persist = require("persist")
++          session.load_data = {step = session.step, data = MultiplayerLobby.toBase64(assert(persist.compress(before))), peers = session.peers}
++        end
++        if not ok then error(err, 0) end
++        return
++      end
++    end
++    return save(self, session)
++  end
++end

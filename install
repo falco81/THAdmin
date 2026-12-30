@@ -1,0 +1,587 @@
+#!/bin/bash
+# THAdmin installer. Run "./install --help" for the options.
+set -Eeuo pipefail
+umask 022
+
+here=$(dirname "$(readlink -f "$0")")
+app=/opt/THAdmin
+etc=/etc/THAdmin
+state=$etc/install.conf
+config=$etc/config.json
+unit=/etc/systemd/system/thadmin.service
+update_unit=/etc/systemd/system/thadmin-update@.service
+rules=/etc/polkit-1/rules.d/50-THAdmin.rules
+site=/etc/nginx/conf.d/THAdmin.conf
+data=/var/lib/THAdmin
+backup=/var/lib/THAdmin-before-upgrade # not in $data, which belongs to the user of the web service
+backups=/var/backups/THAdmin
+version=$(<"$here/VERSION")
+
+usage() {
+    cat <<EOF
+THAdmin $version installer
+
+Usage: ./install [OPTION]
+
+  (no option)   Install THAdmin. Asks for the settings, installs every missing
+                package and sets up nginx, MariaDB, a self-signed certificate, the
+                firewall (iptables) and the service. The game server (openth/install.sh)
+                is installed or upgraded first when it is missing or cannot be
+                administered yet; its running games are saved and go on.
+  --upgrade     Upgrade an existing installation offline, without asking anything.
+                Settings, database, certificate and administrators are kept.
+                If anything fails, the previous version is restored.
+  --help        Show this help.
+  --version     Show the version.
+
+Installed files:
+  $app             program and web files
+  $etc             configuration, certificate and key (tls/)
+  <OpenTH directory>/var/admin   saved games, bans and the socket of the game server
+  $site
+  $unit
+  $update_unit
+  $data
+  $backups  a place for backups on this server
+
+The signature of the release is checked by updates from the web interface only, never by
+this script. It therefore also works when the release key has been replaced.
+
+Replace the certificate:
+  copy yours to $etc/tls/server.crt and server.key,
+  then run: systemctl reload nginx
+
+Create an administrator or reset a password:
+  $app/bin/thadmin set-password NAME
+  (type the password and press Enter)
+
+Show what is in a backup, with --yes restore it:
+  $app/bin/thadmin restore FILE [--yes] [--only app|game]
+EOF
+}
+
+say()  { printf '\n\033[1m%s\033[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '\033[33m  Warning: %s\033[0m\n' "$*" >&2; }
+die()  { printf '\033[31mError: %s\033[0m\n' "$*" >&2; exit 1; }
+trap 'die "the installation stopped at line $LINENO ($BASH_COMMAND)"' ERR
+
+ask() { # ask VARIABLE "question" "default" "regular expression" "hint"
+    local answer
+    while :; do
+        read -r -p "  $2${3:+ [$3]}: " answer || die "no answer was given"
+        answer=${answer:-$3}
+        if [[ $answer =~ $4 ]]; then printf -v "$1" '%s' "$answer"; return; fi
+        info "$5"
+    done
+}
+
+confirm() { # confirm "question" default(y/n)
+    local answer hint='[y/N]'
+    [ "$2" = y ] && hint='[Y/n]'
+    read -r -p "  $1 $hint: " answer || die "no answer was given"
+    [[ ${answer:-$2} =~ ^[Yy] ]]
+}
+
+ask_password() {
+    local again
+    while :; do
+        read -r -s -p "  Password (at least 10 characters): " admin_password || die "no answer was given"; echo
+        if [ ${#admin_password} -lt 10 ]; then info "The password is too short."; continue; fi
+        read -r -s -p "  Repeat the password: " again; echo
+        [ "$admin_password" = "$again" ] && return
+        info "The passwords differ."
+    done
+}
+
+check_system() {
+    [ "$(id -u)" = 0 ] || die "run this script as root"
+    [ "$(uname -m)" = x86_64 ] || die "only x86_64 systems are supported"
+    command -v systemctl >/dev/null || die "systemd is required"
+    ( cd "$here" && sha256sum --quiet -c SHA256SUMS ) || die "the package is damaged, download it again"
+    [ -f "$here/web/game/corsix-th.wasm.gz" ] && [ -f "$here/openth/install.sh" ] || die "the package is incomplete, download it again"
+    "$here/bin/thadmin" version >/dev/null || die "the program does not run on this processor"
+    local id='' id_like='' version_id=''
+    id=$(. /etc/os-release; echo "$ID"); id_like=$(. /etc/os-release; echo "${ID_LIKE:-}"); version_id=$(. /etc/os-release; echo "$VERSION_ID")
+    command -v dnf >/dev/null || die "dnf is required, use AlmaLinux 9 or a similar system"
+    if ! [[ " $id $id_like " =~ \ (rhel|fedora)\  && $version_id =~ ^9(\.|$) ]]; then
+        warn "made for AlmaLinux 9, this system is $id $version_id"
+    fi
+}
+
+install_tools() { # what this script and the program need, a minimal system lacks some of it
+    local need missing=()
+    for need in ss:iproute tar:tar gzip:gzip xz:xz curl:curl openssl:openssl awk:gawk find:findutils runuser:util-linux \
+        useradd:shadow-utils restorecon:policycoreutils ps:procps-ng hostname:hostname; do
+        command -v "${need%:*}" >/dev/null || missing+=("${need#*:}")
+    done
+    [ ${#missing[@]} -gt 0 ] || return 0
+    say "Installing missing tools"
+    info "${missing[*]}"
+    dnf -q -y install "${missing[@]}" || die "these packages could not be installed: ${missing[*]}. The server needs access to its package repositories"
+}
+
+env_value() { # env_value KEY, from the settings of the game server; those of the administrator win
+    { sed -n "s/^$1=//p" "$openth_dir/local.env" 2>/dev/null; sed -n "s/^$1=//p" "$openth_dir/openth.env" 2>/dev/null; } | head -n1 || true
+}
+
+check_openth() {
+    systemctl cat "$service" >/dev/null 2>&1 || die "the service $service does not exist"
+    user=openth
+    id "$user" >/dev/null 2>&1 || die "the user $user does not exist"
+    group=$(id -gn "$user")
+    game_port=$(env_value OPENTH_PORT); game_port=${game_port:-47800}
+    [ -d "$openth_dir/app/current" ] && [ -d "$openth_dir/thdata/themehos" ] || die "there is no complete OpenTH server in $openth_dir"
+}
+
+find_openth() { # sets server to ready, upgrade (it cannot be administered yet) or new
+    if [ ! -d "$openth_dir/app/current" ]; then
+        server=new
+        info "There is no OpenTH server in $openth_dir. It is installed now, from the data of your Theme Hospital."
+        ask th_data "Folder of Theme Hospital (with DATA, QDATA and LEVELS)" "" '^/[^:]+$' "Enter an absolute path."
+        [ -d "$th_data" ] || die "$th_data does not exist"
+    elif server_ready; then
+        server=ready
+    else
+        server=upgrade
+        info "The installed OpenTH server cannot be administered yet, it gets an addition for that."
+        info "Players keep the same game. Running games are saved, the server restarts and they go on."
+        confirm "Upgrade the server?" y || die "THAdmin needs this addition"
+    fi
+}
+
+server_ready() { # the server has the same addition as this package
+    [ -n "$(env_value OPENTH_ADMIN_SOCKET)" ] && [ "$(cat "$openth_dir/app/current/THADMIN_PATCH" 2>/dev/null)" = "$(patch_sum)" ]
+}
+
+patch_sum() { sha256sum "$here/openth/thadmin.patch" | cut -c1-16; }
+
+prepare_openth() {
+    [ "$server" != ready ] || return 0
+    local release args=()
+    release=$(env_value OPENTH_RELEASE)
+    [ -z "$release" ] || args+=(--release "$release")
+    [ "$server" != new ] || args+=(--data "$th_data")
+    say "The OpenTH server"
+    bash "$here/openth/install.sh" "${args[@]}" || die "the game server could not be prepared, see the messages above"
+}
+
+wait_for_socket() { # the game server opens it when it starts
+    local i
+    for i in $(seq 1 30); do [ ! -S "$openth_dir/var/admin/admin.sock" ] || return 0; sleep 1; done
+    warn "the game server does not offer its administration, see: journalctl -u $service"
+}
+
+newest_stream() { # enable the newest module stream of a package that is not installed yet
+    local stream
+    rpm -q "$2" >/dev/null 2>&1 && return
+    stream=$(dnf -q module list "$1" 2>/dev/null | awk -v m="$1" '$1 == m && $2 ~ /^[0-9.]+$/ { print $2 }' | sort -V | tail -n1 || true)
+    [ -z "$stream" ] || { info "Using $1 $stream"; dnf -q -y module enable "$1:$stream" >/dev/null; }
+}
+
+install_packages() {
+    say "Installing nginx and MariaDB"
+    had_mariadb=0; [ ! -d /var/lib/mysql/mysql ] || had_mariadb=1
+    newest_stream nginx nginx
+    newest_stream mariadb mariadb-server
+    dnf -y install nginx mariadb-server polkit openssl xz
+}
+
+install_samba() { # only for backups to a Windows share, everything else works without it
+    command -v smbclient >/dev/null || dnf -q -y install samba-client >/dev/null 2>&1 ||
+        warn "samba-client could not be installed, backups to a Windows share will not work. Try: dnf install samba-client"
+}
+
+setup_database() {
+    say "Preparing the database"
+    if [ "$had_mariadb" = 0 ]; then
+        printf '# Written by THAdmin: local access only.\n[mysqld]\nbind-address = 127.0.0.1\n' > /etc/my.cnf.d/THAdmin.cnf
+    fi
+    systemctl enable --now mariadb
+    local client=mariadb socket
+    command -v mariadb >/dev/null || client=mysql
+    socket=$("$client" -NBe 'SELECT @@socket') || die "root cannot open the local MariaDB server. If root has a password, put it into /root/.my.cnf and run the installer again"
+    db_password=$(openssl rand -hex 24)
+    "$client" <<EOF
+CREATE DATABASE IF NOT EXISTS thadmin CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER IF NOT EXISTS 'thadmin'@'localhost' IDENTIFIED BY '$db_password';
+ALTER USER 'thadmin'@'localhost' IDENTIFIED BY '$db_password';
+GRANT ALL PRIVILEGES ON thadmin.* TO 'thadmin'@'localhost';
+FLUSH PRIVILEGES;
+EOF
+    db_socket=$socket
+}
+
+write_config() {
+    install -d -m 0755 "$etc"
+    install -m 0640 -o root -g "$group" /dev/null "$config"
+    cat > "$config" <<EOF
+{
+  "listen": "127.0.0.1:$web_port",
+  "game_address": "127.0.0.1:$game_port",
+  "admin_socket": "$openth_dir/var/admin/admin.sock",
+  "openth_dir": "$openth_dir",
+  "openth_service": "$service",
+  "web_dir": "$app/web",
+  "database": {
+    "address": "$db_socket",
+    "name": "thadmin",
+    "user": "thadmin",
+    "password": "$db_password"
+  }
+}
+EOF
+    {
+        echo "# Written by the THAdmin installer, used by --upgrade."
+        printf '%s=%q\n' host "$host" openth_dir "$openth_dir" service "$service" web_port "$web_port"
+    } > "$state"
+}
+
+setup_certificate() {
+    install -d -m 0750 "$etc/tls"
+    [ -s "$etc/tls/server.crt" ] && [ -s "$etc/tls/server.key" ] && return
+    say "Creating a self-signed certificate for $host"
+    ( umask 077; openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 825 \
+        -keyout "$etc/tls/server.key" -out "$etc/tls/server.crt" \
+        -subj "/CN=$host" -addext "subjectAltName=DNS:$host" 2>/dev/null )
+    chmod 0644 "$etc/tls/server.crt"
+}
+
+# Write a generated file, but keep one that the administrator has edited.
+put() { # put TARGET < contents
+    local new sum
+    sum=$etc/.generated-$(basename "$1")
+    new=$(mktemp)
+    cat > "$new"
+    if [ -f "$1" ] && [ -f "$sum" ] && ! sha256sum --status -c "$sum" 2>/dev/null && ! cmp -s "$new" "$1"; then
+        install -m 0644 "$new" "$1.new"
+        warn "$1 was changed by hand and is kept. The current version is in $1.new"
+    else
+        install -m 0644 "$new" "$1"
+        sha256sum "$1" > "$sum"
+    fi
+    rm -f "$new"
+}
+
+fill() { # fill TEMPLATE
+    sed -e "s|@USER@|$user|g; s|@GROUP@|$group|g; s|@OPENTH_DIR@|$openth_dir|g; s|@SERVICE@|$service|g" \
+        -e "s|@HOSTNAME@|$host|g; s|@PORT@|$web_port|g; s|@CERT@|$etc/tls/server.crt|g; s|@KEY@|$etc/tls/server.key|g" \
+        -e "s|@HTTP2_LISTEN@|$http2_listen|g; s|@HTTP2_ON@|$http2_on|g" "$here/deploy/$1"
+}
+
+setup_system_files() {
+    say "Writing the service and web server configuration"
+    local nginx_version
+    nginx_version=$(nginx -v 2>&1 | sed 's/.*nginx\///; s/ .*//')
+    if [ "$(printf '%s\n1.25.1\n' "$nginx_version" | sort -V | head -n1)" = 1.25.1 ]; then
+        http2_listen='' http2_on='    http2 on;\n'
+    else
+        http2_listen=' http2' http2_on=''
+    fi
+    install -d -m 0700 -o "$user" -g "$group" "$data"
+    [ -d /var/backups ] || install -d -m 0755 /var/backups
+    [ -d "$backups" ] || install -d -m 0700 -o "$user" -g "$group" "$backups"
+    fill thadmin.service.in | put "$unit"
+    fill thadmin-update.service.in | put "$update_unit"
+    fill polkit.rules.in | put "$rules"
+    if [ -e /proc/net/if_inet6 ]; then
+        fill nginx.conf.in | put "$site"
+    else # nginx does not start with IPv6 addresses on a system without IPv6
+        fill nginx.conf.in | sed '/listen \[::\]/d' | put "$site"
+        sed -i 's/^\( *\)listen  *\[::\]/\1# &/' /etc/nginx/nginx.conf
+    fi
+    if command -v getenforce >/dev/null && [ "$(getenforce)" != Disabled ]; then
+        setsebool -P httpd_can_network_connect 1 || warn "SELinux may block nginx, run: setsebool -P httpd_can_network_connect 1"
+    fi
+    nginx -t || die "nginx refuses its configuration, see the message above"
+    systemctl daemon-reload
+}
+
+copy_program() {
+    say "Copying the program"
+    rm -rf "$app.new"
+    install -d "$app.new"
+    cp -r "$here"/{bin,web,openth,VERSION,README.md,CHANGELOG.md,LICENSE.md,THIRD-PARTY.md,LICENSES} "$app.new/"
+    chown -R root:root "$app.new"
+    rm -rf "$app.old"
+    [ ! -d "$app" ] || mv "$app" "$app.old"
+    mv "$app.new" "$app"
+    ! command -v restorecon >/dev/null || restorecon -R "$app" || true
+}
+
+firewall_file() { # firewall_file FILE TEST_COMMAND UNIT NAME RULES
+    local file=$1 tester=$2 unit_name=$3 name=$4 new
+    [ -f "$file" ] && [ -n "$5" ] || return 0
+    if grep -qx "#$name" "$file"; then info "$file already contains the rules for $name"; return 0; fi
+    new=$(mktemp)
+    # The rules belong in front of the final REJECT or DROP, otherwise in front of COMMIT.
+    awk -v text="#$name$5" '
+        { line[NR] = $0 }
+        /^-A INPUT -j (REJECT|DROP)/ && !at { at = NR }
+        /^COMMIT/ && !end { end = NR }
+        END { if (!at) at = end; for (i = 1; i <= NR; i++) { if (i == at) print text "\n"; print line[i] } }' "$file" > "$new"
+    if "$tester" --test "$new"; then
+        cat "$new" > "$file"
+        ! systemctl is-active --quiet "$unit_name" || systemctl reload "$unit_name"
+        info "Added the rules for $name to $file"
+    else
+        warn "$file was not changed, because the new rules did not pass the test"
+    fi
+    rm -f "$new"
+}
+
+rule() { # rule PROTOCOL PORT NETWORK...
+    local protocol=$1 port=$2 net
+    shift 2
+    for net in "$@"; do
+        [ "$net" = any ] && net='' || net="-s $net "
+        printf '\n-A INPUT %s-p %s -m state --state NEW -m %s --dport %s -j ACCEPT' "$net" "$protocol" "$protocol" "$port"
+    done
+}
+
+ssh_ports() { # all ports on which this server can be administered now
+    { ss -Hltnp 2>/dev/null | awk '/"sshd"/ { n = split($4, a, ":"); print a[n] }'
+      [ -z "${SSH_CONNECTION:-}" ] || echo "${SSH_CONNECTION##* }"
+    } | grep -E '^[0-9]+$' | sort -un || true
+}
+
+choose_firewall() { # sets firewall to iptables, new-iptables, firewalld or none
+    if [ -f /etc/sysconfig/iptables ] && systemctl is-active --quiet iptables; then firewall=iptables; return; fi
+    if systemctl is-active --quiet nftables; then
+        warn "this server uses its own nftables rules, open the ports there yourself"
+        firewall=none; return
+    fi
+    firewall=new-iptables
+    if systemctl is-active --quiet firewalld; then
+        info "This server uses firewalld. THAdmin sets up iptables, firewalld is switched off."
+        info "Kept open: SSH (port $(ssh_ports | paste -sd' ' | sed 's/^$/22/')). Everything else that firewalld allows now has to be added"
+        info "to /etc/sysconfig/iptables: $(firewall-cmd --list-services 2>/dev/null) $(firewall-cmd --list-ports 2>/dev/null)"
+        confirm "Replace firewalld by iptables?" y || firewall=firewalld
+    else
+        info "No firewall is running. SSH (port $(ssh_ports | paste -sd' ' | sed 's/^$/22/')) stays open, other ports are closed."
+        confirm "Set up iptables?" y || firewall=none
+    fi
+}
+
+install_iptables() {
+    say "Installing iptables"
+    systemctl cat iptables >/dev/null 2>&1 || dnf -y install iptables-nft-services || dnf -y install iptables-services
+    [ -f /etc/sysconfig/iptables ] || die "iptables could not be installed"
+}
+
+start_iptables() { # from firewalld to iptables, and back if it does not work
+    local had=0
+    if systemctl is-active --quiet firewalld; then had=1; systemctl disable --now firewalld >/dev/null 2>&1; systemctl mask firewalld >/dev/null 2>&1; fi
+    if ! systemctl enable --now iptables; then
+        [ "$had" = 0 ] || { systemctl disable --now iptables; systemctl unmask firewalld; systemctl enable --now firewalld; } >/dev/null 2>&1 || true
+        warn "iptables did not start, the firewall is as before. See: journalctl -u iptables"
+        return 0
+    fi
+    if [ -f /etc/sysconfig/ip6tables ]; then systemctl enable --now ip6tables || warn "ip6tables did not start, see: journalctl -u ip6tables"; fi
+    info "iptables is running, the rules are in /etc/sysconfig/iptables and ip6tables"
+}
+
+setup_firewall() {
+    [ "$open_firewall" = 1 ] && [ "$firewall" != none ] || return 0
+    if [ "$firewall" = firewalld ]; then
+        say "Opening the firewall"
+        [ -z "$networks" ] || warn "limiting to networks is only supported with iptables, the ports are open to everyone"
+        firewall-cmd -q --permanent --add-service=http --add-service=https
+        firewall-cmd -q --reload
+        return
+    fi
+    [ "$firewall" != new-iptables ] || install_iptables
+    say "Opening the firewall"
+    local net port v4=() v6=() ssh=''
+    for net in $networks; do [[ $net == *:* ]] && v6+=("$net") || v4+=("$net"); done
+    [ -n "$networks" ] || { v4=(any); v6=(any); }
+    if [ "$firewall" = new-iptables ]; then
+        for port in $(ssh_ports); do [ "$port" = 22 ] || ssh+=$(rule tcp "$port" any); done
+        grep -Eq -- '--dport 22 ' /etc/sysconfig/iptables || ssh+=$(rule tcp 22 any)
+    fi
+    firewall_file /etc/sysconfig/iptables iptables-restore iptables SSH "$ssh"
+    firewall_file /etc/sysconfig/ip6tables ip6tables-restore ip6tables SSH "$ssh"
+    [ ${#v4[@]} = 0 ] || firewall_file /etc/sysconfig/iptables iptables-restore iptables THAdmin "$(rule tcp 80 "${v4[@]}"; rule tcp 443 "${v4[@]}")"
+    [ ${#v6[@]} = 0 ] || firewall_file /etc/sysconfig/ip6tables ip6tables-restore ip6tables THAdmin "$(rule tcp 80 "${v6[@]}"; rule tcp 443 "${v6[@]}")"
+    [ "$firewall" != new-iptables ] || start_iptables
+}
+
+healthy() {
+    local i
+    for i in $(seq 1 40); do
+        # 401 means: running, database open, nobody signed in.
+        [ "$(curl -s -o /dev/null -w '%{http_code}' --noproxy '*' -m 3 "http://127.0.0.1:$web_port/api/me" || true)" = 401 ] && return 0
+        sleep 1
+    done
+    return 1
+}
+
+start_services() {
+    say "Starting"
+    systemctl enable thadmin nginx >/dev/null 2>&1
+    systemctl restart thadmin
+    if ! healthy; then
+        journalctl -u thadmin -n 20 --no-pager || true
+        return 1
+    fi
+    systemctl is-active --quiet nginx && systemctl reload nginx || systemctl restart nginx
+}
+
+load_state() {
+    [ -f "$state" ] && [ -f "$config" ] || die "THAdmin is not installed yet, run ./install without options"
+    # shellcheck disable=SC1090
+    . "$state"
+}
+
+db_value() { # db_value KEY, from the database section of the configuration
+    sed -n '/"database"/,$ s/^ *"'"$1"'" *: *"\(.*\)",\{0,1\} *$/\1/p' "$config" | head -n1
+}
+
+db_run() { # db_run PROGRAM ARGUMENTS, as the database user of THAdmin
+    local program=$1 address where
+    shift
+    command -v "$program" >/dev/null || program=${program/mariadb-dump/mysqldump}
+    command -v "$program" >/dev/null || program=${program/mariadb/mysql}
+    address=$(db_value address)
+    if [[ $address == /* ]]; then where=(--socket="$address"); else where=(--protocol=tcp --host="${address%:*}" --port="${address##*:}"); fi
+    MYSQL_PWD=$(db_value password) "$program" --no-defaults "${where[@]}" --user="$(db_value user)" "$@"
+}
+
+save_previous() {
+    say "Keeping the previous version for the case of a failure"
+    [ ! -d "$app" ] || rm -rf "$app.old"
+    rm -rf "$backup"
+    install -d -m 0700 "$backup"
+    ( umask 077; db_run mariadb-dump --single-transaction --no-tablespaces "$(db_value name)" > "$backup/database.sql" ) ||
+        die "the database could not be backed up, nothing was changed"
+    local file files=()
+    for file in "$unit" "$update_unit" "$rules" "$site" "$etc"/.generated-*; do
+        [ ! -e "$file" ] || files+=("$file")
+    done
+    tar -C / -cf "$backup/files.tar" "${files[@]#/}"
+}
+
+# Runs when the upgrade ends for any reason after the backup and before it has succeeded.
+restore_previous() {
+    trap - ERR EXIT
+    set +e
+    warn "the upgrade failed, returning to version $old"
+    systemctl stop thadmin
+    if [ -d "$app.old" ]; then rm -rf "$app"; mv "$app.old" "$app"; fi
+    rm -rf "$app.new"
+    tar -C / -xf "$backup/files.tar"
+    systemctl daemon-reload
+    local name restored=1
+    name=$(db_value name)
+    db_run mariadb -e "DROP DATABASE \`$name\`; CREATE DATABASE \`$name\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci" &&
+        db_run mariadb "$name" < "$backup/database.sql" || restored=0
+    systemctl start thadmin
+    if [ "$restored" = 1 ] && healthy; then
+        rm -rf "$backup"
+        warn "version $old is running again"
+    else
+        warn "version $old could not be restored completely, the backup is in $backup"
+    fi
+    systemctl is-active --quiet nginx && nginx -t 2>/dev/null && systemctl reload nginx
+    exit 1
+}
+
+do_upgrade() {
+    check_system
+    load_state
+    old=unknown
+    [ ! -f "$app/VERSION" ] || old=$(<"$app/VERSION")
+    say "Upgrading THAdmin $old to $version"
+    install_tools
+    check_openth
+    server=ready
+    server_ready || server=upgrade
+    install_samba
+    setup_certificate
+    save_previous
+    trap restore_previous EXIT
+    trap 'die "the upgrade stopped at line $LINENO ($BASH_COMMAND)"' ERR
+    copy_program
+    prepare_openth
+    setup_system_files
+    start_services || die "the new version did not start, see the messages above"
+    trap - EXIT
+    rm -rf "$app.old" "$backup"
+    say "THAdmin $version is running at https://$host/"
+}
+
+do_install() {
+    check_system
+    [ -t 0 ] || die "the installation asks questions and needs a terminal"
+    say "THAdmin $version"
+    install_tools
+    local again=0 default_host
+    if [ -f "$state" ]; then
+        info "THAdmin is already installed. Use ./install --upgrade to upgrade it."
+        confirm "Set it up again? The database and the certificate are kept" n || exit 0
+        again=1
+    fi
+    default_host=$(hostname -f 2>/dev/null || hostname); default_host=${default_host,,}
+    [ "$again" = 0 ] || { load_state; default_host=$host; }
+
+    ask host "Web address (host name)" "$default_host" '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$' "Use lower-case letters, digits, dots and dashes."
+    ask openth_dir "OpenTH directory" "${openth_dir:-/opt/OpenTH}" '^/[A-Za-z0-9._/-]+$' "Enter an absolute path without spaces."
+    openth_dir=${openth_dir%/}
+    ask service "OpenTH systemd service" "${service:-openth.service}" '^[A-Za-z0-9_.@-]+$' "Enter the name of the service."
+    [[ $service == *.service ]] || service+=.service
+    find_openth
+    web_port=${web_port:-8090}
+    while [ "$again" = 0 ] && [ -n "$(ss -Hltn "sport = :$web_port")" ]; do web_port=$((web_port + 1)); done
+
+    admin_name=''
+    if [ "$again" = 0 ] || confirm "Create another administrator or reset a password?" n; then
+        ask admin_name "Administrator name" admin '^[A-Za-z0-9._-]{2,32}$' "Use 2 to 32 letters, digits, dots, dashes or underscores."
+        ask_password
+    fi
+
+    open_firewall=0 networks='' firewall=none
+    local ports="80 and 443"
+    if confirm "Open ports $ports in the firewall?" y; then
+        open_firewall=1
+        choose_firewall
+        [ "$firewall" = none ] || ask networks "Web only for these networks (separate with spaces, empty = everyone)" "" '^([0-9a-fA-F.:]+(/[0-9]+)?( +|$))*$' "Example: 192.168.0.0/16 2001:db8::/32"
+    fi
+
+    say "Summary"
+    info "Address:   https://$host/ (self-signed certificate)"
+    info "OpenTH:    $openth_dir, $service$([ "$server" = ready ] || echo " (will be installed or upgraded first)")"
+    case "$open_firewall $firewall" in
+        0* | *none) info "Firewall:  not changed" ;;
+        *) info "Firewall:  ${firewall#new-}, ports $ports, web for ${networks:-everyone}" ;;
+    esac
+    confirm "Install now?" y || exit 0
+
+    install_packages
+    install_samba
+    prepare_openth
+    check_openth
+    wait_for_socket
+    setup_database
+    write_config
+    setup_certificate
+    copy_program
+    setup_system_files
+    if [ -n "$admin_name" ]; then
+        say "Creating the administrator $admin_name"
+        printf '%s\n' "$admin_password" | "$app/bin/thadmin" --config "$config" set-password "$admin_name"
+    fi
+    setup_firewall
+    start_services || die "THAdmin did not start, see the messages above"
+    rm -rf "$app.old"
+    say "Done. Open https://$host/"
+    info "The browser warns about the self-signed certificate. Replace it any time:"
+    info "$etc/tls/server.crt and $etc/tls/server.key, then: systemctl reload nginx"
+}
+
+case "${1:-}" in
+    '') do_install ;;
+    --upgrade) do_upgrade ;;
+    --help | -h) usage ;;
+    --version) echo "$version" ;;
+    *) usage >&2; exit 2 ;;
+esac

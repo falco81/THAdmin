@@ -1,0 +1,4 @@
+{
+ "signed": "{\n \"releases\": [\n  {\n   \"version\": \"1.0.1\",\n   \"date\": \"2026-12-30\",\n   \"size\": 15216929,\n   \"sha256\": \"aec1f8a0fcbcc1a090e99ac9a85400f0384af25d440b4d8153547d110c4657ba\",\n   \"notes\": \"* THAdmin has its home at https://github.com/falco81/THAdmin and looks for updates there.\\n* New release key. Upgrade to this version once by hand with `./install --upgrade`, later versions can be installed\\n  from the page Updates.\\n* Security: the progress of an update and the copy for returning to the previous version are written so that the\\n  user of the web service cannot misuse them to get the rights of root.\"\n  }\n ]\n}",
+ "signature": "TyPcD+/tbV6YEvBU6X7OkiF4hlWGI0fsIAuN4z3EUNeCT/9+H/xzAJiz8Cn6WA4eYa3FpWw6q+FyaiBDpFTPBg=="
+}

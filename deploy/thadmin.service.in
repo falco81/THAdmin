@@ -1,0 +1,33 @@
+[Unit]
+Description=THAdmin web interface
+Documentation=file:///opt/THAdmin/README.md
+Wants=mariadb.service
+After=network.target mariadb.service @SERVICE@
+
+[Service]
+User=@USER@
+Group=@GROUP@
+SupplementaryGroups=systemd-journal
+UMask=0077
+ExecStart=/opt/THAdmin/bin/thadmin --config /etc/THAdmin/config.json serve
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+StateDirectory=THAdmin THAdmin/backup
+StateDirectoryMode=0700
+# Backups may go to a directory of this server. Allow other ones with "systemctl edit".
+ReadWritePaths=@OPENTH_DIR@/var -@OPENTH_DIR@/local.env -/var/backups -/srv -/mnt -/media
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

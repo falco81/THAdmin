@@ -1,0 +1,41 @@
+# filippo.io/edwards25519 v1.2.0
+## explicit; go 1.24.0
+filippo.io/edwards25519
+filippo.io/edwards25519/field
+# github.com/coder/websocket v1.8.17
+## explicit; go 1.26
+github.com/coder/websocket
+github.com/coder/websocket/internal/bpool
+github.com/coder/websocket/internal/errd
+github.com/coder/websocket/internal/util
+github.com/coder/websocket/internal/wsjs
+# github.com/go-sql-driver/mysql v1.11.0
+## explicit; go 1.25.0
+github.com/go-sql-driver/mysql
+github.com/go-sql-driver/mysql/internal/compression
+# github.com/kr/fs v0.1.0
+## explicit
+github.com/kr/fs
+# github.com/pkg/sftp v1.13.13
+## explicit; go 1.25.0
+github.com/pkg/sftp
+github.com/pkg/sftp/internal/encoding/ssh/filexfer
+github.com/pkg/sftp/internal/encoding/ssh/filexfer/openssh
+# golang.org/x/crypto v0.62.0
+## explicit; go 1.26.0
+golang.org/x/crypto/argon2
+golang.org/x/crypto/blake2b
+golang.org/x/crypto/blowfish
+golang.org/x/crypto/chacha20
+golang.org/x/crypto/chacha20poly1305
+golang.org/x/crypto/cryptobyte
+golang.org/x/crypto/cryptobyte/asn1
+golang.org/x/crypto/curve25519
+golang.org/x/crypto/internal/alias
+golang.org/x/crypto/internal/poly1305
+golang.org/x/crypto/ssh
+golang.org/x/crypto/ssh/internal/bcrypt_pbkdf
+# golang.org/x/sys v0.51.0
+## explicit; go 1.26.0
+golang.org/x/sys/cpu
+golang.org/x/sys/windows

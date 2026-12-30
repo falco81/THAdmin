@@ -1,0 +1,10 @@
+# Runtime for the OpenTH server: Ubuntu 24.04, which the game is built for.
+# The game, server code, data and saved games are not in the image (mounted from /opt/OpenTH).
+FROM docker.io/library/ubuntu:24.04
+RUN apt-get update -q \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
+      python3 ca-certificates libgomp1 libfreetype6 libglib2.0-0t64 libxkbcommon0 \
+      libpulse0 libasound2t64 libjack-jackd2-0 libpipewire-0.3-0t64 libx11-6 libxext6 libxcursor1 \
+      libxi6 libxfixes3 libxrandr2 libxss1 libgbm1 libwayland-egl1 libwayland-client0 \
+      libwayland-cursor0 libdecor-0-0 \
+ && rm -rf /var/lib/apt/lists/*
